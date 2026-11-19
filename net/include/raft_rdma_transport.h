@@ -86,6 +86,11 @@ void run_rdma_listener(const std::string &bind_host, int port, const char *tag,
                         const RpcMethodDispatcher &dispatch,
                         std::atomic<bool> *stop_flag = nullptr);
 
+/* 이 프로세스의 rdma_invoke 가 완료를 기다릴 때 스핀하는 예산(µs).
+ * 0 = 스핀 없이 완료 이벤트로 깨어남, >0 = 그만큼 스핀 후 잠듦. 기본 2000.
+ * raft_client 만 0 으로 쓴다 -- raft_node 의 AE 경로는 기본값을 유지한다. */
+void rdma_set_client_spin_us(int us);
+
 /* 이 빌드에 RDMA 장치가 하나라도 보이는가. -transport 기본값이 rdma 인데
  * 장치가 없는 호스트에서 기동할 때, 진단 메시지를 위해 쓴다. */
 bool rdma_devices_available();

@@ -23,6 +23,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -76,7 +77,13 @@ constexpr int kCallTimeoutMs = 5000;
  * 쓴다 (11-13: RDMA·TCP 둘 다 폴링). 여기를 바꾸면 그쪽도 바꿀 것. */
 constexpr int kSpinServeUs  = -1;     /* serve_rdma_connection: 무한 */
 // constexpr int kSpinServeUs  = 0;     /* serve_rdma_connection: sleep */
-constexpr int kSpinClientUs = 2000;   /* rdma_invoke: 유계 */
+constexpr int kSpinClientUs = 2000;   /* rdma_invoke: 유계 (raft_node 의 AE / blockcopy 호출) */
+
+/* rdma_invoke 의 스핀 예산, 프로세스 단위. 기본은 kSpinClientUs 이고 raft_client 만
+ * rdma_set_client_spin_us(0) 으로 끈다 (2026-11-19: 클라이언트 C 개가 코어를 하나씩
+ * 잡아 C > 코어 수에서 처리량이 무너졌다). 0 이면 ibv_poll_cq 한 번 뒤 comp channel
+ * poll() 로 잠들고 완료 이벤트에 깨어난다. */
+std::atomic<int> g_spin_client_us{kSpinClientUs};
 
 constexpr int kCqDepth = 8;
 constexpr int kMaxWr = 4;
@@ -436,6 +443,10 @@ RdmaClientHandle *rdma_dial(const std::string &address, int timeout_ms) {
 
 void rdma_close(RdmaClientHandle *h) { delete h; }
 
+void rdma_set_client_spin_us(int us) {
+    g_spin_client_us.store(us < 0 ? 0 : us, std::memory_order_relaxed);   /* 무한은 막는다 (kCallTimeoutMs 무력화) */
+}
+
 std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
                                   const std::vector<uint8_t> &req_body,
                                   const char *err_prefix) {
@@ -453,7 +464,8 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
     uint32_t received = 0;
     while (!got_send || !got_recv) {
         ibv_wc wc{};
-        if (!wait_completion(&h->conn, &wc, kCallTimeoutMs, nullptr, kSpinClientUs)) {
+        if (!wait_completion(&h->conn, &wc, kCallTimeoutMs, nullptr,
+                             g_spin_client_us.load(std::memory_order_relaxed))) {
             throw std::runtime_error("rdma_invoke: timed out on " + method);
         }
         if (wc.opcode == IBV_WC_RECV) {

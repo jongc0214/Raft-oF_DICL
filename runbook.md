@@ -1358,6 +1358,8 @@ C(loop + ext4)는 1~5단계, C′(XFS v4 + 파일 백엔드)는 9단계, 되돌�
 컴퓨트 ext4 ─NVMe-oF→ nvmet (bdev 백엔드, LBA 512) → /dev/loopN (sector 512, direct-io=off)
                                                      → /mnt/nvmet/node<ID>/vol.img (64GiB, 스토리지 ext4) → page cache → PM983
 blockcopy: -devices 는 vol.img (일반 파일 → src 를 버퍼드로 읽음, 배너 read=buffered)
+
+> **2026-11-19:** blockcopy 서버의 일반 파일 버퍼드 읽기(`open_device_for_read`, `read_fds`)와 `start_blockcopy.sh` 의 파일/loop 허용을 제거했다. 이 절의 구성을 다시 돌리려면 그 이전 커밋에서 되살려야 한다.
 ```
 
 **왜 loop 인가 (2026-11-13 실측):** 처음에는 vol.img 를 nvmet **파일 백엔드**(`buffered_io=1`)로 내보냈다.

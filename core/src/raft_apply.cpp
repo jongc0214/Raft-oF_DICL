@@ -70,7 +70,7 @@ struct GcReq {
     std::shared_ptr<EntryCommitSignal> last_signal;
 
     /* 비대표는 mu 대신 자기 m/cv에서 기다린다. done/become_rep은 m으로 보호한다.
-     * done은 gc_publish(mu 밖)에서만 true가 된다. */
+     * done은 gc_wake_members(mu 밖)에서만 true가 된다 -- 성공한 묶음은 대표의 fdatasync 뒤에. */
     std::mutex m;
     std::condition_variable cv;
 
@@ -253,11 +253,11 @@ static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk,
     }
 }
 
-/* 묶음 완료 알림 + 다음 대표 지명. 반드시 mu를 놓은 뒤에 호출한다.
- * 다음 대표를 먼저 깨운다: 그 스레드의 깨어남 지연(~10us)을 나머지 알림과 겹치기 위해.
+/* (a) 다음 대표 지명. persist 직후, 반드시 mu를 놓은 뒤에 호출한다 -- 다음 묶음이
+ * 이 묶음의 AE·fdatasync 와 겹쳐 바로 시작된다.
  * 대표 권한(gc_has_rep)은 큐가 비어 있지 않으면 true로 유지한 채 큐 맨 앞 요청에게 넘기고,
  * 비어 있으면 false로 푼다. 두 판단은 gc_mu 안에서 이뤄져 새 요청의 선출과 틈이 생기지 않는다. */
-static void gc_publish(Server *s, std::vector<GcReq *> &batch, GcReq *self) {
+static void gc_pass_rep(Server *s) {
     GcReq *next = nullptr;
     {
         std::lock_guard<std::mutex> gcl(s->gc_mu);
@@ -272,12 +272,24 @@ static void gc_publish(Server *s, std::vector<GcReq *> &batch, GcReq *self) {
         next->become_rep = true;
         next->cv.notify_one();
     }
+}
+
+/* (b) 묶음 구성원 깨우기. 대표가 리더 로그 fdatasync 를 마친 뒤에 호출한다 -- late sync
+ * (6bf3b1c)의 fdatasync 를 요청마다가 아니라 묶음당 한 번으로 하기 위해서다. 구성원은 이
+ * 알림 전까지 자고 있으므로, 깨어나면 자기 엔트리가 이미 flush 된 상태다.
+ * 실패한 묶음(commit_batch_locked 오류)은 flush 할 것이 없어 sync_err 없이 바로 부른다.
+ * sync_err 가 있으면 구성원에게 오류로 전한다. */
+static void gc_wake_members(std::vector<GcReq *> &batch, GcReq *self,
+                            const std::string &sync_err) {
     for (GcReq *r : batch) {
         if (r == self) {
             continue;   /* 대표 자신은 기다리지 않는다 */
         }
         /* notify는 r->m을 쥔 채로 한다: r의 스레드가 먼저 반환해 req(cv 포함)를 파괴하지 못하게 */
         std::lock_guard<std::mutex> g(r->m);
+        if (!sync_err.empty() && r->error.empty()) {
+            r->error = "leader fdatasync failed: " + sync_err;
+        }
         r->done = true;
         r->cv.notify_one();
     }
@@ -346,10 +358,10 @@ static ApplyResult apply_internal(Server *s,
 
     /* ---- Lock A ---- */
     // [Group Commit]
+    std::vector<GcReq *> batch;   /* 대표만 채운다. fdatasync 뒤 구성원을 깨울 때 다시 쓴다 */
     if (is_rep) {
         std::unique_lock<std::mutex> lk(s->mu);
 
-        std::vector<GcReq *> batch;
         batch.push_back(&req);
         {
             std::lock_guard<std::mutex> gcl(s->gc_mu);
@@ -397,7 +409,12 @@ static ApplyResult apply_internal(Server *s,
 #endif
 
         lk.unlock();
-        gc_publish(s, batch, &req);
+        gc_pass_rep(s);
+        /* commit_batch_locked 의 실패(fail())는 묶음 전원에게 같은 오류를 넣는다 -- 대표의
+         * req.error 가 곧 묶음의 성패다. 실패 묶음은 flush 할 것이 없으니 바로 깨운다. */
+        if (!req.error.empty()) {
+            gc_wake_members(batch, &req, "");
+        }
     }
 
     if (!req.error.empty()) {
@@ -419,9 +436,34 @@ static ApplyResult apply_internal(Server *s,
     const int64_t pre_repl_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         t_repl - t_enter).count();
 #endif
-    s->append_entries(sink);   /* shared_ptr 복사가 워커에게 전달된다 */
+    /* AE 트리거도 묶음당 한 번: 대표만 한다. 대표는 묶음 전체를 persist 한 뒤 부르므로 AE 워커는
+     * 깨어나면 묶음 끝까지 보낸다. 구성원이 다시 부르면 워커의 pending 만 다시 세워, 지금 회차가
+     * 끝난 뒤 보낼 것 없는 회차(빈 AE)가 한 번 더 돌 수 있다. */
+    if (is_rep) {
+        try {
+            s->append_entries(sink);   /* shared_ptr 복사가 워커에게 전달된다 */
+        } catch (const std::exception &e) {
+            /* 대표가 여기서 빠지면 아래 gc_wake_members 에 닿지 못해 구성원이 영원히 잔다 */
+            gc_wake_members(batch, &req, std::string("append_entries: ") + e.what());
+            throw;
+        }
+    }
 
-    s->io.cached_fd->fdatasync();   /* 리더의 로그 flush를 AppendEntries 뒤로 이동 */
+    /* 리더 로그 flush 는 AE 뒤 (late sync, 6bf3b1c). 묶음당 한 번: 대표만 하고, 끝난 뒤
+     * 구성원을 깨운다 (gc_wake_members). 구성원은 깨어난 뒤 여기를 지나도 is_rep 가
+     * false 라 flush 하지 않는다 -- 예전에는 구성원마다 같은 파일에 fdatasync 를 했다. */
+    if (is_rep) {
+        std::string sync_err;
+        try {
+            s->io.cached_fd->fdatasync();
+        } catch (const std::exception &e) {
+            sync_err = e.what();
+        }
+        gc_wake_members(batch, &req, sync_err);
+        if (!sync_err.empty()) {
+            throw std::runtime_error(sync_err);   /* 예전과 같다: 대표의 RPC 오류 */
+        }
+    }
 
     {
         /* 주의: last_signal->mu를 잡은 상태에서 s.mu를 잡으면 안 된다.

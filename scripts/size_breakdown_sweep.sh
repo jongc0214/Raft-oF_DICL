@@ -79,7 +79,7 @@ export SIZES="${SIZES:-256 1024 4096 16384 65536 262144}"
 # export SIZES="${SIZES:-4096 32768 262144}" 
 export ENTRY_SIZES=1   # SIZES 는 헤더 포함 엔트리 크기
 export REPS="${REPS:-3}"
-export N="${N:-10000}"
+export N="${N:-30000}"
 export BATCH=1
 
 "$REPO/scripts/apply_latency_sweep.sh" "$OUTDIR"

@@ -182,6 +182,11 @@ int main(int argc, char **argv) {
                              "(use -transport tcp)\n");
         return 1;
     }
+    /* 클라이언트는 응답을 스핀으로 기다리지 않는다 -- 완료 이벤트로 깨어난다.
+     * 스핀하면 클라이언트 하나가 코어 하나를 잡아, 클라이언트 수가 코어 수를 넘을 때
+     * 처리량이 무너졌다 (2026-11-19, scripts/client_scaling_sweep.sh c=64).
+     * 대가: RPC 마다 깨어남 지연이 client_us 에 더해진다. TCP 클라이언트는 그대로 스핀한다. */
+    rdma_set_client_spin_us(0);
     RpcDial dial = dialer_for(transport_kind);
 
     try {

@@ -1,0 +1,73 @@
+#!/usr/bin/env bpftrace
+/*
+ * trace_leader_sched.bt -- 리더 raft_node 의 스레드마다 "CPU 를 못 받아 기다린 시간"을 잰다.
+ * client_scaling_sweep.sh 의 c=64 에서 srv_avg 가 4배 뛴 원인이 리더 CPU 경합인지,
+ * 경합이면 어느 스레드가 밀리는지 본다 (2026-11-19).
+ *
+ * 사용 (리더 호스트, 측정 중에 켜고 끝나면 Ctrl-C):
+ *   sudo bpftrace -o <출력파일> scripts/trace_leader_sched.bt $(pgrep -x raft_node)
+ *
+ * 출력 키는 TID 다. 역할은 생성 순서로 정해진다 (raft_lifecycle.cpp start(), raft_node_main.cpp):
+ *   PID              main (대기만)
+ *   PID+1 .. +(n-1)  AE 워커 (팔로워마다 하나, push 모드면 push I/O 워커가 끼어든다)
+ *   그다음 3개       main_loop, apply 워커, slot_gc 워커
+ *   그다음 1개       RPC 리스너 (rdma_cm 이벤트)
+ *   그 뒤 TID 전부    serve 스레드 (클라이언트 연결마다 하나, 측정 중에 생긴다)
+ * 시작 직후 `ls /proc/$(pgrep -x raft_node)/task` 로 고정 스레드 TID 를 적어 둘 것.
+ *
+ * 맵 (단위 us):
+ *   @runq_us[tid]        깨어났거나 선점된 뒤 다시 CPU 를 받기까지 기다린 시간 stats
+ *   @runq_hist_us        같은 값, 스레드 구분 없는 분포
+ *   @preempted[tid]      실행 중에 빼앗긴 횟수 (비자발적 문맥 교환)
+ *   @preempted_by[tid, comm]  빼앗은 쪽 comm (raft_node 끼리인지, 다른 프로세스인지)
+ *   @oncpu_us[tid]       CPU 를 쓴 시간 합 (스핀 스레드는 여기서 크다)
+ */
+
+BEGIN
+{
+	printf("trace_leader_sched: pid %d, Ctrl-C to stop\n", $1);
+}
+
+tracepoint:sched:sched_switch
+{
+	/* 나가는 쪽: 지금 CPU 의 현재 태스크 = prev */
+	if (pid == $1) {
+		$t = (uint64)tid;
+		@mine[$t] = 1;
+		if (@in[$t]) {
+			@oncpu_us[$t] = sum((nsecs - @in[$t]) / 1000);
+			delete(@in[$t]);
+		}
+		/* 하위 8비트 0 = 실행 가능 상태로 나감 = 선점 (6.x 는 선점 시 TASK_REPORT_MAX 를 싣는다) */
+		if ((args.prev_state & 0xff) == 0) {
+			@preempted[$t] = count();
+			@preempted_by[$t, args.next_comm] = count();
+			@q[$t] = nsecs;
+		}
+	}
+	/* 들어오는 쪽 */
+	$n = (uint64)args.next_pid;
+	if (@mine[$n]) {
+		if (@q[$n]) {
+			$w = (nsecs - @q[$n]) / 1000;
+			@runq_us[$n] = stats($w);
+			@runq_hist_us = hist($w);
+			delete(@q[$n]);
+		}
+		@in[$n] = nsecs;
+	}
+}
+
+tracepoint:sched:sched_wakeup
+{
+	$n = (uint64)args.pid;
+	if (@mine[$n]) {
+		@q[$n] = nsecs;
+	}
+}
+
+END
+{
+	clear(@mine); clear(@in); clear(@q);
+	printf("\n=== keys: tid. 역할은 머리 주석의 생성 순서로 ===\n");
+}
