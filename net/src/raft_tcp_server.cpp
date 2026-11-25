@@ -227,6 +227,82 @@ bool dispatch_raft_method(Server *server, const std::string &method,
     return dispatch_client_method(method, body, rsp_body, server);
 }
 
+/* RDMA 폴러용 디스패처 (run_rdma_listener_polled). 클라이언트 apply 는 비동기로 넘기고, 결과가
+ * 나오면 done 에서 동기 경로(dispatch_client_method)와 같은 응답을 만들어 보낸다. 바로 답할 수
+ * 있는 조회는 폴러에서 처리하고, 나머지(AE/RequestVote, at_count 로 기다리는 GetHash 등)는
+ * 연결을 전용 스레드로 넘긴다. */
+static AsyncDispatchResult dispatch_client_async(Server *server, const std::string &method,
+                                                 std::vector<uint8_t> &body, const RpcReply &reply) {
+    /* -io-cpus 고정은 하지 않는다: 리더 persist I/O 는 persist 워커가 하고, 그 워커가 고정된다 */
+
+    if (method == rpc_method::kClientApply) {
+        rpcproto::ClientApplyRequest proto_req;
+        proto_req.ParseFromArray(body.data(), static_cast<int>(body.size()));
+        ClientApplyRequest req;
+        client_apply_request_from_proto(proto_req, req);
+
+        const auto apply_t0 = std::chrono::steady_clock::now();
+        server->apply_submit(std::move(req.commands), false,
+            [reply, apply_t0](const ApplyResult &res, bool busy, const ApplyTimings *) {
+                ClientApplyResponse rsp;
+                rsp.error = res.error;
+                rsp.busy = busy;
+                rsp.retry_after_ms = busy ? apply_busy_retry_after_ms() : 0;
+                rsp.latency_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - apply_t0).count();
+                rpcproto::ClientApplyResponse proto_rsp;
+                client_apply_response_to_proto(rsp, &proto_rsp);
+                std::vector<uint8_t> out(static_cast<size_t>(proto_rsp.ByteSizeLong()));
+                proto_rsp.SerializeToArray(out.data(), static_cast<int>(out.size()));
+                reply("", out);
+            });
+        return AsyncDispatchResult::Handled;
+    }
+
+    if (method == rpc_method::kClientApplyTimed) {
+        rpcproto::ClientApplyTimedRequest proto_req;
+        proto_req.ParseFromArray(body.data(), static_cast<int>(body.size()));
+        ClientApplyTimedRequest req;
+        client_apply_timed_request_from_proto(proto_req, req);
+
+        server->apply_submit(std::move(req.commands), true,
+            [reply](const ApplyResult &res, bool busy, const ApplyTimings *tp) {
+                ApplyTimings t = (tp != nullptr) ? *tp : ApplyTimings{};
+                ClientApplyTimedResponse rsp;
+                rsp.error = res.error;
+                rsp.busy = busy;
+                rsp.retry_after_ms = busy ? apply_busy_retry_after_ms() : 0;
+                rsp.l_handler_ns = t.l_handler_ns;
+                rsp.l_persist_ns = t.l_persist_ns;
+                rsp.ae_net_ns = t.ae_net_ns;
+                rsp.f_handler_ns = t.f_handler_ns;
+                rsp.repl_net_ns = t.repl_net_ns;
+                rsp.replication_ns = t.storage_io_ns;   /* 원본 Replication = StorageIO */
+                rsp.quorum_wait_ns = t.quorum_wait_ns;
+                rsp.total_ns = t.total_ns;
+                rsp.storage_read_ns = t.storage_read_ns;
+                rsp.storage_write_ns = t.storage_write_ns;
+                rsp.storage_sync_ns = t.storage_sync_ns;
+                rpcproto::ClientApplyTimedResponse proto_rsp;
+                client_apply_timed_response_to_proto(rsp, &proto_rsp);
+                std::vector<uint8_t> out(static_cast<size_t>(proto_rsp.ByteSizeLong()));
+                proto_rsp.SerializeToArray(out.data(), static_cast<int>(out.size()));
+                reply("", out);
+            });
+        return AsyncDispatchResult::Handled;
+    }
+
+    if (method == rpc_method::kClientEcho || method == rpc_method::kClientGetCommitIndex ||
+        method == rpc_method::kClientGetAEBatchStats) {
+        std::vector<uint8_t> rsp_body;
+        dispatch_client_method(method, body, rsp_body, server);
+        reply("", rsp_body);
+        return AsyncDispatchResult::Handled;
+    }
+
+    return AsyncDispatchResult::Promote;
+}
+
 void serve_connection(int fd, Server *server) {
     serve_rpc_connection(fd, "raft",
         [server](const std::string &method, const std::vector<uint8_t> &body,
@@ -245,15 +321,31 @@ void run_tcp_server(int port, Server *server,
 void run_raft_server(TransportKind kind, const std::string &bind_host, int port,
                       Server *server, std::atomic<bool> *stop_flag) {
     if (kind == TransportKind::Rdma) {
-        run_rdma_listener(bind_host, port, "raft",
+        /* 폴러 하나가 모든 연결을 받는다. 클라이언트 apply 는 비동기, 피어(AE/RequestVote) 연결은
+         * 첫 요청에서 전용 스레드로 넘어간다. 바퀴 끝에 persist 워커를 깨워 묶음을 맡긴다. */
+        run_rdma_listener_polled(bind_host, port, "raft",
+            [server](const std::string &method, std::vector<uint8_t> &body, const RpcReply &reply) {
+                return dispatch_client_async(server, method, body, reply);
+            },
             [server](const std::string &method, const std::vector<uint8_t> &body,
                      std::vector<uint8_t> &rsp_body) {
                 return dispatch_raft_method(server, method, body, rsp_body);
             },
+            [server]() { server->apply_kick(); },
             stop_flag);
         return;
     }
-    run_tcp_server(port, server, stop_flag);
+    /* TCP 도 RDMA 와 같은 서버 구조 (D25: 두 전송의 차이를 전송 고유 비용으로만 남긴다) */
+    run_rpc_listener_polled(port, "raft",
+        [server](const std::string &method, std::vector<uint8_t> &body, const RpcReply &reply) {
+            return dispatch_client_async(server, method, body, reply);
+        },
+        [server](const std::string &method, const std::vector<uint8_t> &body,
+                 std::vector<uint8_t> &rsp_body) {
+            return dispatch_raft_method(server, method, body, rsp_body);
+        },
+        [server]() { server->apply_kick(); },
+        stop_flag);
 }
 
 } /* namespace nvmeof_raft */

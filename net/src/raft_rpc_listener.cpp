@@ -8,9 +8,15 @@
 #include <vector>
 
 #include <sys/socket.h>
+#include <sys/epoll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 /* net/include/raft_rpc_listener.h 의 구현. Raft 노드와 스토리지 노드가 같은 코드를 쓴다. */
 
@@ -36,18 +42,10 @@ void consume_http_connect_request(int fd) {
     }
 }
 
-void serve_rpc_connection(int fd, const char *tag,
-                                  const RpcMethodDispatcher &dispatch) {
-    try {
-        consume_http_connect_request(fd);
-        send_http_connect_ok(fd);
-    } catch (const std::exception &e) {
-        std::cerr << "[warn] " << tag << " handshake failed: " << e.what() << std::endl;
-        ::close(fd);
-        return;
-    }
-
-    WireServerCodec codec(fd);
+/* 연결 하나의 요청 루프 (핸드셰이크 뒤). 반환 시 fd 를 닫는다.
+ * serve_rpc_connection 과, TCP 폴러가 전용 스레드로 넘긴 연결이 같이 쓴다. */
+static void serve_rpc_frames(int fd, const char *tag, const RpcMethodDispatcher &dispatch,
+                             WireServerCodec &codec) {
     while (true) {
         WireServerCodec::RequestHeader hdr;
         std::vector<uint8_t> body;
@@ -85,6 +83,21 @@ void serve_rpc_connection(int fd, const char *tag,
         }
     }
     ::close(fd);
+}
+
+void serve_rpc_connection(int fd, const char *tag,
+                                  const RpcMethodDispatcher &dispatch) {
+    try {
+        consume_http_connect_request(fd);
+        send_http_connect_ok(fd);
+    } catch (const std::exception &e) {
+        std::cerr << "[warn] " << tag << " handshake failed: " << e.what() << std::endl;
+        ::close(fd);
+        return;
+    }
+
+    WireServerCodec codec(fd);
+    serve_rpc_frames(fd, tag, dispatch, codec);
 }
 
 void run_rpc_listener(int port, const char *tag,
@@ -141,6 +154,279 @@ void run_rpc_listener(int port, const char *tag,
 
         std::thread([on_connection, conn_fd]() { on_connection(conn_fd); }).detach();
     }
+    ::close(listen_fd);
+}
+
+/* ============================================================
+ * TCP 폴링 서버 (헤더 주석)
+ * ============================================================ */
+namespace {
+
+/* 폴러가 보는 연결 하나. 응답은 아무 스레드(apply 워커 등)에서나 오므로 쓰기와 닫기를
+ * write_mu 로 묶는다 -- 닫힌 뒤 같은 번호로 재사용된 fd 에 쓰지 않게 한다. */
+struct PolledTcpConn {
+    int fd = -1;
+    bool handshaken = false;
+    std::vector<uint8_t> in;   /* 받은 바이트. [in_head, in.size()) 가 아직 처리하지 않은 부분 */
+    size_t in_head = 0;
+    std::mutex write_mu;
+    bool closed = false;       /* write_mu 아래 */
+};
+
+void close_polled_conn(PolledTcpConn &c) {
+    std::lock_guard<std::mutex> g(c.write_mu);
+    if (!c.closed) {
+        c.closed = true;
+        ::close(c.fd);
+    }
+}
+
+RpcReply make_tcp_polled_reply(const std::shared_ptr<PolledTcpConn> &c, uint64_t seq,
+                               const char *tag, const std::string &method) {
+    return [c, seq, tag, method](const std::string &err, const std::vector<uint8_t> &rsp_body) {
+        if (!err.empty()) {
+            std::cerr << "[rpc-error] " << tag << " " << method << ": " << err << std::endl;
+        }
+        std::lock_guard<std::mutex> g(c->write_mu);
+        if (c->closed) {
+            return;   /* 끊긴 연결: 버린다 */
+        }
+        try {
+            wire_write_response(c->fd, seq, err, rsp_body);
+        } catch (const std::exception &e) {
+            std::cerr << "[rpc-error] " << tag << " write_response for " << method
+                      << " failed: " << e.what() << std::endl;
+        }
+    };
+}
+
+/* HTTP CONNECT 요청 끝("\n\n")의 다음 위치, 없으면 0 */
+size_t find_handshake_end(const std::vector<uint8_t> &in, size_t head) {
+    for (size_t i = head + 1; i < in.size(); i++) {
+        if (in[i] == '\n' && in[i - 1] == '\n') {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+} /* anonymous namespace */
+
+void run_rpc_listener_polled(int port, const char *tag,
+                             const RpcAsyncDispatcher &async_dispatch,
+                             const RpcMethodDispatcher &sync_dispatch,
+                             const std::function<void()> &after_sweep,
+                             std::atomic<bool> *stop_flag) {
+    const std::string where = std::string("run_rpc_listener_polled(") + tag + ")";
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        throw std::runtime_error(where + ": socket() failed");
+    }
+    int one = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(listen_fd);
+        throw std::runtime_error(where + ": bind() failed on port " + std::to_string(port));
+    }
+    /* 클라이언트 수십 개가 동시에 붙는다 (run_rpc_listener 의 16 은 accept 전용 스레드 전제) */
+    if (::listen(listen_fd, 256) != 0) {
+        ::close(listen_fd);
+        throw std::runtime_error(where + ": listen() failed");
+    }
+    ::fcntl(listen_fd, F_SETFL, ::fcntl(listen_fd, F_GETFL) | O_NONBLOCK);
+
+    int ep = ::epoll_create1(0);
+    if (ep < 0) {
+        ::close(listen_fd);
+        throw std::runtime_error(where + ": epoll_create1 failed");
+    }
+    struct epoll_event lev{};
+    lev.events = EPOLLIN;
+    lev.data.ptr = nullptr;   /* nullptr = listen fd */
+    ::epoll_ctl(ep, EPOLL_CTL_ADD, listen_fd, &lev);
+
+    std::unordered_map<PolledTcpConn *, std::shared_ptr<PolledTcpConn>> conns;
+    std::vector<std::thread> promoted;
+    std::vector<uint8_t> rbuf(kWireReaderBufBytes);
+    struct epoll_event evs[64];
+
+    auto drop = [&](PolledTcpConn *raw) {
+        ::epoll_ctl(ep, EPOLL_CTL_DEL, raw->fd, nullptr);
+        close_polled_conn(*raw);
+        conns.erase(raw);
+    };
+
+    while (stop_flag == nullptr || !stop_flag->load()) {
+        int nev = ::epoll_wait(ep, evs, 64, 0);   /* 타임아웃 0: 스핀 (RDMA 폴러와 같은 정책) */
+        for (int k = 0; k < nev; k++) {
+            /* ---- 새 연결 ---- */
+            if (evs[k].data.ptr == nullptr) {
+                for (;;) {
+                    int fd = ::accept(listen_fd, nullptr, nullptr);
+                    if (fd < 0) {
+                        break;   /* EAGAIN: 다 받았다 */
+                    }
+                    /* [수정-3] listen 소켓의 타임아웃이 상속되지 않게 지운다 (DECISIONS.md D3) */
+                    struct timeval no_timeout{};
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+                    int one2 = 1;
+                    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof(one2));
+                    auto c = std::make_shared<PolledTcpConn>();
+                    c->fd = fd;
+                    struct epoll_event cev{};
+                    cev.events = EPOLLIN;
+                    cev.data.ptr = c.get();
+                    if (::epoll_ctl(ep, EPOLL_CTL_ADD, fd, &cev) != 0) {
+                        ::close(fd);
+                        continue;
+                    }
+                    conns.emplace(c.get(), std::move(c));
+                }
+                continue;
+            }
+
+            auto it = conns.find(static_cast<PolledTcpConn *>(evs[k].data.ptr));
+            if (it == conns.end()) {
+                continue;   /* 이번 바퀴에서 이미 닫혔다 */
+            }
+            std::shared_ptr<PolledTcpConn> c = it->second;
+
+            /* ---- 받을 수 있는 만큼 받는다 (소켓은 블로킹, 읽기만 MSG_DONTWAIT) ---- */
+            bool gone = false;
+            for (;;) {
+                ssize_t n = ::recv(c->fd, rbuf.data(), rbuf.size(), MSG_DONTWAIT);
+                if (n > 0) {
+                    c->in.insert(c->in.end(), rbuf.data(), rbuf.data() + n);
+                    if (static_cast<size_t>(n) < rbuf.size()) {
+                        break;
+                    }
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                }
+                gone = true;   /* 0 = 상대가 닫음, 그 밖의 오류 */
+                break;
+            }
+
+            /* ---- 핸드셰이크 ---- */
+            if (!c->handshaken) {
+                size_t end = find_handshake_end(c->in, c->in_head);
+                if (end != 0) {
+                    try {
+                        std::lock_guard<std::mutex> g(c->write_mu);
+                        send_http_connect_ok(c->fd);
+                    } catch (const std::exception &e) {
+                        std::cerr << "[warn] " << tag << " handshake failed: " << e.what() << std::endl;
+                        gone = true;
+                    }
+                    c->in_head = end;
+                    c->handshaken = true;
+                }
+            }
+
+            /* ---- 완성된 요청 프레임마다 ---- */
+            bool promoted_now = false;
+            while (!gone && c->handshaken) {
+                WireRequestFrame f;
+                size_t used = 0;
+                try {
+                    used = wire_parse_request(c->in.data() + c->in_head, c->in.size() - c->in_head, f);
+                } catch (const std::exception &e) {
+                    std::cerr << "[rpc-error] " << tag << " bad frame: " << e.what() << std::endl;
+                    gone = true;
+                    break;
+                }
+                if (used == 0) {
+                    break;   /* 덜 왔다 */
+                }
+                c->in_head += used;
+
+                RpcReply reply = make_tcp_polled_reply(c, f.seq, tag, f.method);
+                AsyncDispatchResult res = AsyncDispatchResult::Handled;
+                try {
+                    res = async_dispatch(f.method, f.body, reply);
+                } catch (const std::exception &e) {
+                    reply(e.what(), {});
+                }
+                if (res == AsyncDispatchResult::Promote) {
+                    /* 전용 스레드로: 남은 바이트를 넘겨 이 요청부터 기존 연결당 루프로 */
+                    std::vector<uint8_t> leftover(c->in.begin() + static_cast<long>(c->in_head), c->in.end());
+                    ::epoll_ctl(ep, EPOLL_CTL_DEL, c->fd, nullptr);
+                    conns.erase(c.get());
+                    const int fd = c->fd;
+                    /* sync_dispatch 는 값으로: 승격 스레드는 종료 때 떼어 두므로 이 함수보다 오래 산다 */
+                    promoted.emplace_back([fd, tag, sync_dispatch, f, leftover]() {
+                        WireServerCodec codec(fd, leftover);
+                        std::string err;
+                        std::vector<uint8_t> rsp_body;
+                        try {
+                            if (!sync_dispatch(f.method, f.body, rsp_body)) {
+                                err = "unregistered method: " + f.method;
+                            }
+                        } catch (const std::exception &e) {
+                            err = e.what();
+                        }
+                        if (!err.empty()) {
+                            std::cerr << "[rpc-error] " << tag << " " << f.method << ": " << err << std::endl;
+                        }
+                        try {
+                            codec.write_response(f.seq, err, rsp_body);
+                        } catch (const std::exception &e) {
+                            std::cerr << "[rpc-error] " << tag << " write_response for "
+                                      << f.method << " failed: " << e.what() << std::endl;
+                            ::close(fd);
+                            return;
+                        }
+                        serve_rpc_frames(fd, tag, sync_dispatch, codec);   /* 끝에서 fd 를 닫는다 */
+                    });
+                    promoted_now = true;
+                    break;
+                }
+            }
+            if (promoted_now) {
+                continue;
+            }
+
+            /* 처리한 앞부분을 버린다 */
+            if (c->in_head == c->in.size()) {
+                c->in.clear();
+                c->in_head = 0;
+            } else if (c->in_head > (1u << 20)) {
+                c->in.erase(c->in.begin(), c->in.begin() + static_cast<long>(c->in_head));
+                c->in_head = 0;
+            }
+            if (gone) {
+                drop(c.get());
+            }
+        }
+
+        if (after_sweep) {
+            after_sweep();
+        }
+    }
+
+    /* 종료: 폴러가 가진 연결을 닫는다. 승격 스레드는 run_rpc_listener 처럼 떼어 둔다
+     * (연결당 루프는 스핀 recv 라 stop 을 보지 않는다 -- 기존 accept 루프와 같은 처리). */
+    for (auto &kv : conns) {
+        ::epoll_ctl(ep, EPOLL_CTL_DEL, kv.second->fd, nullptr);
+        close_polled_conn(*kv.second);
+    }
+    conns.clear();
+    for (auto &t : promoted) {
+        if (t.joinable()) {
+            t.detach();
+        }
+    }
+    ::close(ep);
     ::close(listen_fd);
 }
 

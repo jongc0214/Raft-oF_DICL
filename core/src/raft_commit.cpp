@@ -20,6 +20,11 @@ constexpr uint64_t kSlotGcFloorTicks = 100;
 /* apply_pending이 한 번에 상태머신에 반영하는 엔트리 수 상한. */
 constexpr int kApplyBatchLimit = 64;
 
+/* normal 모드 리더가 apply 뒤에도 남겨 두는 명령 바이트 상한 (release_retained_commands_locked).
+ * 평소 남는 양은 진행 중인 엔트리뿐이다 (c=64 x 4K 면 ~256KB). 팔로워가 멈춰 min match 가 서도
+ * 이 이상은 쌓이지 않고, 그보다 뒤처진 팔로워는 예전처럼 디스크에서 읽는다. */
+constexpr size_t kNormalRetainBytes = 1ull << 30;
+
 } /* anonymous namespace */
 
 void Server::signal_committed_batch(
@@ -108,6 +113,9 @@ void Server:: advance_commit_index_locked(
                 if (entry_term == raft.current_term) {
                     uint64_t prev_commit = raft.commit_index;
                     raft.commit_index = majority_idx;
+                    /* apply_timed 의 QuorumWait 끝점 (c=1 전제, raft_timings.h last_commit_ns) */
+                    prof.last_commit_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
 
                     /* "Signal committed for entries newly committed.
                      *  Non-blocking cap=1 sends; safe under s.mu." */
@@ -149,7 +157,7 @@ void Server:: advance_commit_index_locked(
  *  applyWorker goroutine. Acquires s.mu in bounded batches so other
  *  callers... can interleave mutex use."
  * ============================================================ */
-void Server::apply_pending() {
+size_t Server::apply_pending() {
     std::vector<std::pair<std::function<void(ApplyResult)>, ApplyResult>> sinks;
     struct SinkFlusher {
         decltype(sinks) &v;
@@ -158,10 +166,11 @@ void Server::apply_pending() {
     
     std::lock_guard<std::mutex> lk(mu);
     if (raft.state != ServerState::Leader) {
-        return;
+        return 0;
     }
 
     int applied = 0;
+    size_t total_applied = 0;   /* 반환값. applied 는 배치 상한마다 0 으로 돌아간다 */
     uint64_t oldest = oldest_log_index();
 
     while (raft.last_applied >= oldest &&
@@ -174,15 +183,25 @@ void Server::apply_pending() {
             if (log_entry.result_sink) {
                 sinks.emplace_back(std::move(log_entry.result_sink), std::move(res));
             }
+        } else if (log_entry.result_sink) {
+            /* 빈 명령도 결과(빈 값)를 알린다 -- apply 요청은 이 알림으로 끝난다 (raft_apply.cpp).
+             * 예전에는 요청 스레드가 200ms 상한으로 기다리다 빈 결과로 돌아갔다. */
+            sinks.emplace_back(std::move(log_entry.result_sink), ApplyResult{});
         }
         log_entry.cmd_len = log_entry.command.size();
-        log_entry.command.clear();
+        if (replication_mode == ReplicationMode::Normal) {
+            /* 남긴다 -- 늦은 팔로워의 AE 가 쓴다. release_retained_commands_locked 가 지운다 */
+            apply_retain_bytes += log_entry.command.size();
+        } else {
+            log_entry.command.clear();
+        }
         log_entry.result_sink = nullptr;
         log_entry.committed = nullptr;   /* Go: logEntry.committed = nil */
         log_entry.ring_slot = 0;
         raft.last_applied++;
         
         applied++;
+        total_applied++;
         
         if (applied >= kApplyBatchLimit) {
             /* 배치 상한에 닿았다. 원본은 여기서 reset_election_timeout()을
@@ -196,11 +215,33 @@ void Server::apply_pending() {
              * -- DECISIONS.md U3. */
             reset_election_timeout();
             if (raft.state != ServerState::Leader && raft.state != ServerState::Follower) {
-                return;
+                return total_applied;
             }
             oldest = oldest_log_index();
             applied = 0;
         }
+    }
+    if (replication_mode == ReplicationMode::Normal) {
+        release_retained_commands_locked();
+    }
+    return total_applied;
+}
+
+/* 남겨 둔 명령을 지운다: 모든 팔로워가 받은 것(gc_up_to 이하)과, 상한(kNormalRetainBytes)을 넘은
+ * 만큼 오래된 것부터. s.mu 보유. apply_pending 과 do_slot_gc(trim_log_locked 전에)가 부른다. */
+void Server::release_retained_commands_locked() {
+    const uint64_t oldest = oldest_log_index();
+    if (apply_retain_lo < oldest) {
+        apply_retain_lo = oldest;   /* 이미 잘려 나간 엔트리 */
+    }
+    while (apply_retain_lo < raft.last_applied &&
+           (apply_retain_lo <= ring.gc_up_to || apply_retain_bytes > kNormalRetainBytes)) {
+        if (apply_retain_lo < ring.tail_log_index) {
+            CommandBytes &c = raft.log[log_slice(apply_retain_lo)].command;
+            apply_retain_bytes -= std::min(apply_retain_bytes, c.size());
+            c.clear();
+        }
+        apply_retain_lo++;
     }
 }
 
@@ -241,6 +282,11 @@ void Server::do_slot_gc() {
     if (freed) {
         recompute_head_slot();
         ring_not_full.notify_all();   /* Go의 Broadcast() 대응 */
+    }
+
+    /* normal: trim 전에 남겨 둔 명령을 정리한다 -- 잘려 나갈 엔트리의 바이트를 셈에서 뺀다 */
+    if (replication_mode == ReplicationMode::Normal) {
+        release_retained_commands_locked();
     }
 
     /* 슬롯을 해제한 것과 같은 기준으로 in-memory log 벡터도 잘라낸다

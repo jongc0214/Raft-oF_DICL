@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,28 @@ void run_rdma_listener(const std::string &bind_host, int port, const char *tag,
  * 0 = 스핀 없이 완료 이벤트로 깨어남, >0 = 그만큼 스핀 후 잠듦. 기본 2000.
  * raft_client 만 0 으로 쓴다 -- raft_node 의 AE 경로는 기본값을 유지한다. */
 void rdma_set_client_spin_us(int us);
+
+/* ============================================================
+ * 폴링 서버 (raft_node 전용, 2026-11-19).
+ * 스레드 하나가 CM 이벤트와 모든 연결의 CQ 를 차례로 폴링한다 (무한 스핀, 코어 1개).
+ * 연결마다 스레드를 띄우는 run_rdma_listener 와 달리, 클라이언트 요청은 async_dispatch 가
+ * 받아 비동기로 처리하고 reply 로 응답한다 -- 연결 수가 늘어도 스레드가 늘지 않는다.
+ * brpc 의 RDMA 폴링 모드(rdma_use_polling)와 같은 구조다.
+ *
+ * async_dispatch 반환:
+ *   Handled  이 요청을 맡았다. reply 를 (지금 또는 나중에, 어느 스레드에서든) 정확히 한 번 부른다.
+ *   Promote  이 연결을 전용 스레드로 넘긴다 (팔로워로 오는 AE/RequestVote 처럼 오래 걸리거나
+ *            블록하는 메서드). 스레드는 이 요청부터 sync_dispatch 로 처리하고 기존
+ *            serve_rdma_connection 루프를 돈다. body 를 건드리지 않고 반환해야 한다.
+ * after_sweep: 한 바퀴를 돌 때마다 부른다 (raft_node 는 여기서 persist 워커를 깨운다 -- 디스크 일은
+ *              폴러가 하지 않는다).
+ * ============================================================ */
+/* RpcReply / AsyncDispatchResult / RpcAsyncDispatcher 는 TCP 폴러와 같이 쓴다 (raft_rpc_listener.h) */
+void run_rdma_listener_polled(const std::string &bind_host, int port, const char *tag,
+                              const RpcAsyncDispatcher &async_dispatch,
+                              const RpcMethodDispatcher &sync_dispatch,
+                              const std::function<void()> &after_sweep,
+                              std::atomic<bool> *stop_flag = nullptr);
 
 /* 이 빌드에 RDMA 장치가 하나라도 보이는가. -transport 기본값이 rdma 인데
  * 장치가 없는 호스트에서 기동할 때, 진단 메시지를 위해 쓴다. */

@@ -155,7 +155,7 @@ std::pair<ReplSample, bool> ReplSink::quorum_sample(){
 
 void derive_apply_timings(const ApplyWalls &w, ReplSink *sink,
                           const ProfilingSink &prof, ApplyTimings &t) {
-    t.l_persist_ns = w.nvme_ns;
+    t.l_persist_ns = w.nvme_ns + w.sync_tail_ns;
     /* LHandler = AE 발사 전까지 리더가 쓴 시간 - 자기 묶음의 persist.
      * 그룹 커밋 큐 대기와 mu 대기가 여기 들어간다 (예전 a_held 기준에서는 residual). */
     t.l_handler_ns =
@@ -229,7 +229,18 @@ void derive_apply_timings(const ApplyWalls &w, ReplSink *sink,
      * (write_pba_rt = storage_copy)가 있고, 팔로워는 복사를 하지 않는다. 다만 팔로워가
      * 핸들러 안에서 장치 flush 를 하는 지연은 StorageIO 다. */
     const bool pre_ae_copy = sample.leader_side || sample.pushed;
- 
+
+    /* 송신 전 구간 (2026-11-20): AE 트리거(t_repl) -> 쿼럼 팔로워에게 AE 를 보낸 시각.
+     * 워커 깨어남 + Lock B 대기 + AE 조립이고, 리더가 AE 를 내보내기 전에 쓴 시간이라
+     * LHandler 로 보낸다. AE 전 복사(Leader-Side)나 push 대기(push)는 이 구간 안에 있지만
+     * 이미 다른 항(ReplNet+StorageIO / LPersist)이 가지므로 빼고 남은 만큼만 옮긴다.
+     * 송신 시각을 모르면(폴백 표본) 0 -- 예전 정의 그대로다. */
+    const int64_t pre_send_ns =
+        (sample.send_ns != 0 && w.t_repl_ns != 0) ? timings_clamp0(sample.send_ns - w.t_repl_ns) : 0;
+    const int64_t pre_ae_copy_ns = pre_ae_copy ? sample.write_pba_rt_ns : 0;
+    const int64_t send_gap_ns = timings_clamp0(pre_send_ns - pre_ae_copy_ns);
+    t.l_handler_ns += send_gap_ns;
+
     if (pre_ae_copy) {
         /*
          * Leader-side:
@@ -259,13 +270,14 @@ void derive_apply_timings(const ApplyWalls &w, ReplSink *sink,
                 : sample.r2_ns;
  
         /*
-         * leader-side copy와 AE RPC가 둘 다 replicate_ns에 포함되므로
-         * 둘 다 빼야 실제 이후 quorum wait가 남음.
+         * leader-side copy(또는 push 대기), 송신 전 남은 구간, AE RPC가 모두
+         * replicate_ns에 포함되므로 다 빼야 응답 이후 커밋 부기가 남음.
          */
         t.quorum_wait_ns =
             timings_clamp0(
                 w.replicate_ns
                 - sample.write_pba_rt_ns
+                - send_gap_ns
                 - sample.ae_rt_ns);
     } else {
         /*
@@ -279,17 +291,18 @@ void derive_apply_timings(const ApplyWalls &w, ReplSink *sink,
          *           ├─ ReplNet
          *           └─ StorageIO
          *
-         * 이후 QuorumWait
+         * 이후 QuorumWait (송신 전 구간은 LHandler 로 갔으므로 뺀다)
          */
- 
+
         t.f_handler_ns =
             timings_clamp0(
                 sample.r2_ns -
                 sample.write_pba_rt_ns);
- 
+
         t.quorum_wait_ns =
             timings_clamp0(
                 w.replicate_ns -
+                send_gap_ns -
                 sample.ae_rt_ns);
     }
 }

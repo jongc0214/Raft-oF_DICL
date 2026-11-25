@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <fcntl.h>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -120,6 +121,9 @@ struct RdmaConn {
 
     /* 커넥션당 동시 1건 (헤더의 직렬화 규약) */
     std::mutex call_mu;
+
+    /* 폴링 서버의 응답 직렬화. 응답은 apply 워커 등 아무 스레드에서나 온다 */
+    std::mutex reply_mu;
 
     /* 서버 쪽 커넥션 스레드 종료 신호 */
     std::atomic<bool> stop{false};
@@ -636,6 +640,196 @@ void run_rdma_listener(const std::string &bind_host, int port, const char *tag,
 
     for (auto &c : conns) { c->stop.store(true); }
     for (auto &t : threads) { if (t.joinable()) { t.join(); } }
+    conns.clear();
+
+    rdma_destroy_id(listener);
+    rdma_destroy_event_channel(ec);
+}
+
+namespace {
+
+/* 폴링 서버의 응답. 요청을 받은 연결에 다음 요청 자리를 깔고(post_recv) 응답을 보낸다 --
+ * serve_rdma_connection 과 같은 순서다. 연결당 진행 중 요청은 하나라 send_buf 를 같이 쓰지
+ * 않지만, 폴러와 다른 스레드가 같은 QP 에 post 하므로 reply_mu 로 묶는다. */
+RpcReply make_polled_reply(const std::shared_ptr<RdmaConn> &c, const char *tag,
+                           const std::string &method) {
+    return [c, tag, method](const std::string &err, const std::vector<uint8_t> &rsp_body) {
+        std::lock_guard<std::mutex> g(c->reply_mu);
+        if (c->stop.load()) {
+            return;   /* 끊긴 연결: 버린다 */
+        }
+        try {
+            post_recv(c.get());
+            size_t len = encode_frame(c.get(), err, err.empty() ? rsp_body : std::vector<uint8_t>{});
+            post_send(c.get(), len);
+        } catch (const std::exception &e) {
+            c->stop.store(true);
+            std::cerr << "[rpc-error] " << tag << " reply " << method << ": " << e.what() << "\n";
+            return;
+        }
+        if (!err.empty()) {
+            std::cerr << "[rpc-error] " << tag << " " << method << ": " << err << "\n";
+        }
+    };
+}
+
+} /* anonymous namespace */
+
+void run_rdma_listener_polled(const std::string &bind_host, int port, const char *tag,
+                              const RpcAsyncDispatcher &async_dispatch,
+                              const RpcMethodDispatcher &sync_dispatch,
+                              const std::function<void()> &after_sweep,
+                              std::atomic<bool> *stop_flag) {
+    rdma_event_channel *ec = rdma_create_event_channel();
+    if (ec == nullptr) { fail("rdma_create_event_channel"); }
+    /* 폴러가 CM 이벤트를 기다리지 않고 매 바퀴 확인한다 */
+    int fl = ::fcntl(ec->fd, F_GETFL);
+    if (fl < 0 || ::fcntl(ec->fd, F_SETFL, fl | O_NONBLOCK) < 0) { fail("fcntl(O_NONBLOCK)"); }
+
+    rdma_cm_id *listener = nullptr;
+    if (rdma_create_id(ec, &listener, nullptr, RDMA_PS_TCP) != 0) { fail("rdma_create_id"); }
+
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(static_cast<uint16_t>(port));
+    sin.sin_addr.s_addr = INADDR_ANY;
+    if (!bind_host.empty() && bind_host != "0.0.0.0") {
+        if (::inet_pton(AF_INET, bind_host.c_str(), &sin.sin_addr) != 1) {
+            throw std::runtime_error("rdma: bind address '" + bind_host +
+                                      "' is not an IPv4 address (RDMA needs the "
+                                      "IPoIB address, not a hostname)");
+        }
+    }
+    if (rdma_bind_addr(listener, reinterpret_cast<sockaddr *>(&sin)) != 0) {
+        int e = errno;
+        std::string where = (bind_host.empty() ? std::string("0.0.0.0") : bind_host) +
+                            ":" + std::to_string(port);
+        throw std::runtime_error(
+            "rdma: rdma_bind_addr(" + where + "): " + std::strerror(e) +
+            " -- RDMA 포트 공간은 ss 에 안 보인다. 같은 포트를 쓰는 리스너가"
+            " 있는지 `rdma resource show cm_id | grep :" + std::to_string(port) +
+            "` 로 확인할 것");
+    }
+    if (rdma_listen(listener, 16) != 0) { fail("rdma_listen"); }
+
+    /* conns: 모든 연결 (리스너가 끝날 때까지 보관 -- run_rdma_listener 와 같다).
+     * active: 폴러가 CQ 를 도는 연결. 끊기거나 승격되면 빠진다. */
+    std::vector<std::shared_ptr<RdmaConn>> conns;
+    std::vector<std::shared_ptr<RdmaConn>> active;
+    std::vector<std::thread> promoted;
+
+    auto drop_active = [&active](RdmaConn *c) {
+        for (size_t i = 0; i < active.size(); i++) {
+            if (active[i].get() == c) {
+                active.erase(active.begin() + static_cast<long>(i));
+                return;
+            }
+        }
+    };
+
+    while (stop_flag == nullptr || !stop_flag->load()) {
+        /* ---- CM 이벤트 (연결 수락·성립·끊김) ---- */
+        rdma_cm_event *ev = nullptr;
+        while (rdma_get_cm_event(ec, &ev) == 0) {
+            rdma_cm_event_type type = ev->event;
+            rdma_cm_id *cid = ev->id;
+            rdma_ack_cm_event(ev);
+
+            if (type == RDMA_CM_EVENT_CONNECT_REQUEST) {
+                auto c = std::make_shared<RdmaConn>();
+                try {
+                    setup_conn(c.get(), cid);
+                    post_recv(c.get());
+                    rdma_conn_param cp{};
+                    cp.initiator_depth = 1;
+                    cp.responder_resources = 1;
+                    cp.rnr_retry_count = 7;
+                    if (rdma_accept(cid, &cp) != 0) { fail("rdma_accept"); }
+                } catch (const std::exception &e) {
+                    std::cerr << "[rpc-error] " << tag << " accept failed: " << e.what() << "\n";
+                    rdma_reject(cid, nullptr, 0);
+                    c->id = nullptr;   /* cid 소유권을 넘기지 않는다 */
+                    continue;
+                }
+                cid->context = c.get();
+                conns.push_back(std::move(c));
+            } else if (type == RDMA_CM_EVENT_ESTABLISHED) {
+                auto *raw = static_cast<RdmaConn *>(cid->context);
+                for (auto &c : conns) {
+                    if (c.get() == raw) { active.push_back(c); break; }
+                }
+            } else if (type == RDMA_CM_EVENT_DISCONNECTED) {
+                auto *raw = static_cast<RdmaConn *>(cid->context);
+                if (raw != nullptr) {
+                    raw->stop.store(true);   /* 승격된 연결의 스레드도 이것으로 끝난다 */
+                    drop_active(raw);
+                }
+            }
+        }
+
+        /* ---- 연결마다 완료 하나씩 ---- */
+        for (size_t i = 0; i < active.size(); ) {
+            std::shared_ptr<RdmaConn> c = active[i];
+            ibv_wc wc{};
+            int n = ibv_poll_cq(c->cq, 1, &wc);
+            if (n == 0) { i++; continue; }
+            if (n < 0 || wc.status != IBV_WC_SUCCESS) {
+                if (!c->stop.load()) {
+                    std::cerr << "[rpc-error] " << tag << " connection closed: "
+                              << (n < 0 ? "ibv_poll_cq failed" : ibv_wc_status_str(wc.status)) << "\n";
+                }
+                c->stop.store(true);
+                active.erase(active.begin() + static_cast<long>(i));
+                continue;
+            }
+            if (wc.opcode != IBV_WC_RECV) { i++; continue; }   /* 직전 응답의 SEND 완료 */
+
+            std::string method;
+            std::vector<uint8_t> body;
+            try {
+                decode_frame(c.get(), wc.byte_len, method, body);
+            } catch (const std::exception &e) {
+                std::cerr << "[rpc-error] " << tag << " bad frame: " << e.what() << "\n";
+                c->stop.store(true);
+                active.erase(active.begin() + static_cast<long>(i));
+                continue;
+            }
+
+            RpcReply reply = make_polled_reply(c, tag, method);
+            AsyncDispatchResult res = AsyncDispatchResult::Handled;
+            try {
+                res = async_dispatch(method, body, reply);
+            } catch (const std::exception &e) {
+                reply(e.what(), {});
+            }
+            if (res == AsyncDispatchResult::Promote) {
+                /* 전용 스레드로: 이 요청을 sync_dispatch 로 처리하고 기존 루프를 돈다 */
+                active.erase(active.begin() + static_cast<long>(i));
+                promoted.emplace_back([c, tag, &sync_dispatch, method, body, reply]() {
+                    std::string err;
+                    std::vector<uint8_t> rsp_body;
+                    try {
+                        if (!sync_dispatch(method, body, rsp_body)) {
+                            err = "unregistered method: " + method;
+                        }
+                    } catch (const std::exception &e) {
+                        err = e.what();
+                    }
+                    reply(err, rsp_body);
+                    serve_rdma_connection(c.get(), tag, sync_dispatch);
+                });
+                continue;
+            }
+            i++;
+        }
+
+        if (after_sweep) {
+            after_sweep();
+        }
+    }
+
+    for (auto &c : conns) { c->stop.store(true); }
+    for (auto &t : promoted) { if (t.joinable()) { t.join(); } }
     conns.clear();
 
     rdma_destroy_id(listener);

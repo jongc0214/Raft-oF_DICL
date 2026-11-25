@@ -32,6 +32,14 @@ namespace {
 /* 상시 워커 스레드가 CV에서 깨어나 done 플래그를 확인하는 주기.
  * 신호를 놓쳐도 이 주기로 종료를 감지한다. */
 constexpr int kApplyWorkerPollMs = 50;
+
+/* apply 워커가 마지막으로 엔트리를 적용한 뒤 잠들기 전에 다음 커밋 알림을 스핀으로 기다리는 시간.
+ * 커밋 간격(c=1 에서 ~100us)보다 길어 부하가 이어지는 동안은 잠들지 않는다 -- cv 깨어남
+ * 지연이 커밋 -> apply -> 응답 경로에서 빠진다. 대가는 그동안 코어 하나. 한가하면 잠든다.
+ * kPushIoSpinUs 와 같은 근거. 리더만 깨워지므로 팔로워의 apply 워커는 스핀하지 않는다.
+ * 2026-11-20: 1000 -> 2000. normal 256K 는 요청 간격이 ~1063us 라 1000 이면 다음 커밋 직전에
+ * 잠들어 apply 경로에 cv 깨어남(~5-12us)이 붙었다 (residual 로 보임). */
+constexpr int kApplySpinUs = 2000;
 constexpr int kSlotGcWorkerPollMs = 100;
 
 /* [Push Integration] */
@@ -284,10 +292,24 @@ void Server::start() {
     workers.main_thread = std::thread([this]() { main_loop(); });
     workers.apply_thread = std::thread([this]() { apply_worker_loop(); });
     workers.slot_gc_thread = std::thread([this]() { slot_gc_worker_loop(); });
+    /* persist 워커: 비동기 apply 의 묶음 처리 (리더 로그 pwrite -> AE -> fdatasync).
+     * -io-cpus 는 리더 persist I/O 를 하는 스레드에 거는 것이므로 여기서 고정한다. */
+    workers.persist_thread = std::thread([this]() {
+        if (!io.io_cpus.empty()) {
+            int rc = pin_current_thread(io.io_cpus);
+            if (rc != 0) {
+                std::fprintf(stderr, "[WARN] -io-cpus %s: pthread_setaffinity_np failed (%s) -- "
+                             "persist worker stays unpinned\n",
+                             format_cpu_list(io.io_cpus).c_str(), std::strerror(rc));
+            }
+        }
+        persist_worker_loop();
+    });
 }
 
 void Server::stop() {
     done.store(true);
+    fail_inflight_applies("server shutting down");
 
     /* 대기 중인 워커/클라이언트를 모두 깨운다 */
     {
@@ -300,6 +322,11 @@ void Server::stop() {
         workers.slot_gc_notify_pending = true;
     }
     workers.slot_gc_notify_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(workers.persist_notify_mu);
+        workers.persist_notify_pending = true;
+    }
+    workers.persist_notify_cv.notify_all();
 
     // [Persistent Worker]
     for (auto &w : workers.ae_workers) {
@@ -328,6 +355,9 @@ void Server::stop() {
     }
     if (workers.apply_thread.joinable()) {
         workers.apply_thread.join();
+    }
+    if (workers.persist_thread.joinable()) {
+        workers.persist_thread.join();
     }
     if (workers.slot_gc_thread.joinable()) {
         workers.slot_gc_thread.join();
@@ -386,6 +416,12 @@ void Server::main_loop() {
             break;
         }
 
+        /* 리더가 아니면, 로그에 들어갔지만 끝나지 않은 apply 요청을 오류로 끝낸다 (비었으면 바로
+         * 반환). 비동기 요청은 기다리는 스레드가 없어 스스로 알 수 없다 (raft_apply.cpp). */
+        if (st != ServerState::Leader) {
+            fail_inflight_applies("leadership lost before commit");
+        }
+
         if (loop_sleep_us > 0) {
             std::this_thread::sleep_for(std::chrono::microseconds(loop_sleep_us));
         }
@@ -401,7 +437,17 @@ void Server::main_loop() {
  *  신호를 여기 보냄; applyWorker가 별도 고루틴에서 pending entries를 drain")
  * ============================================================ */
 void Server::apply_worker_loop() {
+    /* 스핀 기한 = 마지막으로 실제 적용한 시각 + kApplySpinUs. 그 안에서는 잠들지 않는다.
+     * 기한을 "마지막 적용" 기준으로 두는 이유: 리더에서는 main_loop 가 커밋이 전진하지 않아도
+     * ~200us 마다 이 워커를 깨운다(advance_commit_index_locked). 깨어난 것만으로 스핀하면
+     * 한가할 때도 영원히 스핀하고(2026-11-19 perf 로 확인), 반대로 그런 헛깨움마다 스핀을
+     * 끝내면 부하 중에도 잠들어 버린다. */
+    auto spin_until = std::chrono::steady_clock::time_point{};
     while (true) {
+        while (!workers.apply_notify_pending.load(std::memory_order_acquire) && !done.load() &&
+               std::chrono::steady_clock::now() < spin_until) {
+            __builtin_ia32_pause();   /* SMT 형제 스레드에 발행 슬롯을 양보 */
+        }
         {
             std::unique_lock<std::mutex> lk(workers.apply_notify_mu);
             workers.apply_notify_cv.wait_for(lk, std::chrono::milliseconds(kApplyWorkerPollMs),
@@ -411,7 +457,9 @@ void Server::apply_worker_loop() {
         if (done.load()) {
             return;
         }
-        apply_pending();
+        if (apply_pending() > 0) {
+            spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(kApplySpinUs);
+        }
     }
 }
 

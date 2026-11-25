@@ -450,13 +450,22 @@ struct WorkerPool {
     std::thread main_thread;      /* timeout / become_leader / heartbeat / advance_commit_index */
     std::thread apply_thread;     /* apply_notify_cv 대기 -> apply_pending */
     std::thread slot_gc_thread;   /* slot_gc_notify_cv 대기 -> do_slot_gc */
+    std::thread persist_thread;   /* persist_notify_cv 대기 -> 그룹 커밋 묶음 처리 (raft_apply.cpp) */
     bool started = false;
 
     /* apply 워커 깨우기. advance_commit_index가 commit_index를 전진시킨 뒤
      * non-blocking으로 신호한다. */
     std::condition_variable apply_notify_cv;
     std::mutex apply_notify_mu;
-    bool apply_notify_pending = false;
+    /* atomic: apply 워커가 스핀하는 동안 락 없이 읽는다 (raft_lifecycle.cpp apply_worker_loop).
+     * 세우는 쪽은 지금처럼 apply_notify_mu 아래에서 세우고 notify_one 한다. */
+    std::atomic<bool> apply_notify_pending{false};
+
+    /* persist 워커 깨우기 (비동기 apply). 폴러가 요청을 넣은 바퀴 끝에, 또는 동기 대표가 대표
+     * 권한을 놓을 때(큐 맨 앞이 비동기 요청) 세운다. atomic 인 이유는 apply 와 같다 (스핀 중 읽기). */
+    std::condition_variable persist_notify_cv;
+    std::mutex persist_notify_mu;
+    std::atomic<bool> persist_notify_pending{false};
 
     /* slot GC 워커 깨우기. */
     std::condition_variable slot_gc_notify_cv;

@@ -69,6 +69,30 @@ void serve_rpc_connection(int fd, const char *tag, const RpcMethodDispatcher &di
  * on_connection은 accept된 fd의 소유권을 넘겨받는다 (닫을 책임까지). */
 void run_rpc_listener(int port, const char *tag, const std::function<void(int)> &on_connection, std::atomic<bool> *stop_flag = nullptr);
 
+/* ---- 폴링 서버의 공통 계약 (RDMA run_rdma_listener_polled, TCP run_rpc_listener_polled) ----
+ * async_dispatch 반환:
+ *   Handled  이 요청을 맡았다. reply 를 (지금 또는 나중에, 어느 스레드에서든) 정확히 한 번 부른다.
+ *   Promote  이 연결을 전용 스레드로 넘긴다 (팔로워로 오는 AE/RequestVote 처럼 오래 걸리거나
+ *            블록하는 메서드). 그 스레드가 이 요청부터 sync_dispatch 로 처리하고 연결당 루프를 돈다.
+ *            body 를 건드리지 않고 반환해야 한다.
+ * after_sweep: 폴러가 한 바퀴를 돌 때마다 부른다 (raft_node 는 persist 워커를 깨운다). */
+using RpcReply = std::function<void(const std::string &err, const std::vector<uint8_t> &rsp_body)>;
+enum class AsyncDispatchResult { Handled, Promote };
+using RpcAsyncDispatcher =
+    std::function<AsyncDispatchResult(const std::string &method, std::vector<uint8_t> &body,
+                                      const RpcReply &reply)>;
+
+/* ---- TCP 폴링 서버 (raft_node 전용, 2026-11-19) ----------------------------
+ * 스레드 하나가 epoll(타임아웃 0, 무한 스핀)로 listen fd 와 모든 연결을 본다. 연결마다 받은
+ * 바이트를 모아 HTTP CONNECT 핸드셰이크와 요청 프레임을 직접 꺼낸다 (wire_parse_request).
+ * RDMA 폴러(run_rdma_listener_polled)와 같은 구조라 두 전송의 서버 구조가 같다 (D25).
+ * 기존 run_rpc_listener / serve_rpc_connection 은 blockcopy 서버가 그대로 쓴다. */
+void run_rpc_listener_polled(int port, const char *tag,
+                             const RpcAsyncDispatcher &async_dispatch,
+                             const RpcMethodDispatcher &sync_dispatch,
+                             const std::function<void()> &after_sweep,
+                             std::atomic<bool> *stop_flag = nullptr);
+
 } /* namespace nvmeof_raft */
 
 #endif /* RAFT_RPC_LISTENER_H */

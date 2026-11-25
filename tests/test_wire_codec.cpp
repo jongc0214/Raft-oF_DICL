@@ -253,3 +253,97 @@ TEST_CASE("WireReader: 무한 스핀은 SO_RCVTIMEO 와 무관하게 데이터�
     CHECK(x[0] == 9);
     CHECK(x[1] == 8);
 }
+
+/* ---- TCP 폴러용 (run_rpc_listener_polled) ---- */
+
+namespace {
+/* 클라이언트 코덱이 실제로 보내는 요청 바이트를 만든다 (형식을 손으로 다시 쓰지 않는다) */
+std::vector<uint8_t> client_request_bytes(const std::string &method, uint64_t seq,
+                                          const std::vector<uint8_t> &body) {
+    SockPair sp;
+    WireClientCodec cli(sp.a);
+    cli.write_request(method, seq, body);
+    std::vector<uint8_t> out(2 + method.size() + 8 + 4 + body.size());
+    size_t got = 0;
+    while (got < out.size()) {
+        ssize_t n = ::recv(sp.b, out.data() + got, out.size() - got, 0);
+        REQUIRE(n > 0);
+        got += static_cast<size_t>(n);
+    }
+    return out;
+}
+}  // namespace
+
+TEST_CASE("wire_parse_request: 클라이언트 코덱이 보낸 프레임을 조각나도, 여러 개 붙어도 꺼낸다") {
+    std::vector<uint8_t> all;
+    for (int i = 0; i < 3; i++) {
+        auto one = client_request_bytes("Raft.ClientApply", static_cast<uint64_t>(40 + i),
+                                        pattern(100 + i * 30000, static_cast<uint8_t>(i)));
+        all.insert(all.end(), one.begin(), one.end());
+    }
+
+    /* 1) 한 번에: 세 프레임을 차례로 */
+    size_t off = 0;
+    for (int i = 0; i < 3; i++) {
+        WireRequestFrame f;
+        size_t used = wire_parse_request(all.data() + off, all.size() - off, f);
+        REQUIRE(used > 0);
+        CHECK(f.method == "Raft.ClientApply");
+        CHECK(f.seq == static_cast<uint64_t>(40 + i));
+        CHECK(f.body == pattern(100 + i * 30000, static_cast<uint8_t>(i)));
+        off += used;
+    }
+    CHECK(off == all.size());
+
+    /* 2) 덜 온 프레임은 0 (헤더 중간, body 중간 모두) */
+    WireRequestFrame f;
+    CHECK(wire_parse_request(all.data(), 1, f) == 0);
+    CHECK(wire_parse_request(all.data(), 10, f) == 0);
+    CHECK(wire_parse_request(all.data(), 2 + 16 + 8 + 4 + 50, f) == 0);
+
+    /* 3) method 길이 0 은 오류 (WireServerCodec 과 같은 검사) */
+    std::vector<uint8_t> bad(14, 0);
+    CHECK_THROWS(wire_parse_request(bad.data(), bad.size(), f));
+}
+
+TEST_CASE("wire_write_response: 클라이언트 코덱이 읽는다 (본문, 오류, 빈 본문)") {
+    SockPair sp;
+    WireClientCodec cli(sp.a);
+    cli.write_request("X.Echo", 5, pattern(10, 1));          /* 코덱의 seq 대기표를 채운다 */
+    cli.write_request("X.Echo", 6, pattern(10, 2));
+    cli.write_request("X.Echo", 7, pattern(10, 3));
+
+    wire_write_response(sp.b, 5, "", pattern(70000, 9));
+    wire_write_response(sp.b, 6, "boom", {});
+    wire_write_response(sp.b, 7, "", {});
+
+    auto h1 = cli.read_response_header();
+    CHECK(h1.seq == 5);
+    CHECK(h1.error.empty());
+    CHECK(cli.read_response_body() == pattern(70000, 9));
+    auto h2 = cli.read_response_header();
+    CHECK(h2.seq == 6);
+    CHECK(h2.error == "boom");
+    CHECK(cli.read_response_body().empty());
+    auto h3 = cli.read_response_header();
+    CHECK(h3.seq == 7);
+    CHECK(cli.read_response_body().empty());
+}
+
+TEST_CASE("WireServerCodec(fd, leftover): 폴러가 받아 둔 바이트부터 이어 읽는다") {
+    SockPair sp;
+    auto a = client_request_bytes("Raft.AppendEntries", 1, pattern(300, 4));
+    auto b = client_request_bytes("Raft.AppendEntries", 2, pattern(200, 5));
+    /* 폴러가 a 전체와 b 의 앞 10바이트를 받아 둔 상태에서 넘긴다고 치고, 나머지는 소켓으로 */
+    std::vector<uint8_t> leftover(a);
+    leftover.insert(leftover.end(), b.begin(), b.begin() + 10);
+    wire_write_all(sp.a, b.data() + 10, b.size() - 10);
+
+    WireServerCodec srv(sp.b, leftover);
+    auto h1 = srv.read_request_header();
+    CHECK(h1.seq == 1);
+    CHECK(srv.read_request_body() == pattern(300, 4));
+    auto h2 = srv.read_request_header();
+    CHECK(h2.seq == 2);
+    CHECK(srv.read_request_body() == pattern(200, 5));
+}

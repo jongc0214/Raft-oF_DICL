@@ -21,8 +21,11 @@ export RAFT_ROOT="$SCRIPT_DIR"
 #
 POOL=(
     "1|10.0.0.1:6000|115.145.173.242:6000|node1|/dev/disk/by-id/nvme-SAMSUNG_MZQL2960HCJR-00A07_S64FNE0R906876"   # PM9A3 (나머지와 모델이 다름)
-    "2|10.0.0.2:6000|115.145.173.244:6000|node2|/dev/disk/by-id/nvme-SAMSUNG_MZQLB960HAJR-00007_S437NA0N509498"
-    "3|10.0.0.3:6000|115.145.173.245:6000|node3|/dev/disk/by-id/nvme-SAMSUNG_MZQLB960HAJR-00007_S437NA0N509501"
+    # "2|10.0.0.2:6000|115.145.173.244:6000|node2|/dev/disk/by-id/nvme-SAMSUNG_MZQLB960HAJR-00007_S437NA0N509498"   # 커널 nvmet (11-24 SPDK 로 옮김, 원복 시 이 줄)
+    # "3|10.0.0.3:6000|115.145.173.245:6000|node3|/dev/disk/by-id/nvme-SAMSUNG_MZQLB960HAJR-00007_S437NA0N509501"   # 커널 nvmet (11-24 SPDK 로 옮김, 원복 시 이 줄)
+    "2|10.0.0.2:6000|115.145.173.244:6000|nqn.2016-06.io.spdk:node2|/dev/ublkb2"
+    "3|10.0.0.3:6000|115.145.173.245:6000|nqn.2016-06.io.spdk:node3|/dev/ublkb3"
+    # "4|10.0.0.4:6000|115.145.173.123:6000|nqn.2016-06.io.spdk:node4|/dev/disk/by-id/nvme-SAMSUNG_MZQLB960HAJR-00007_S437NA0N509494"   # 11-19 TCP 루프백 pull 실험 (원복: /dev/ublkb4)
     "4|10.0.0.4:6000|115.145.173.123:6000|nqn.2016-06.io.spdk:node4|/dev/ublkb4"
     "5|10.0.0.5:6000|115.145.173.124:6000|nqn.2016-06.io.spdk:node5|/dev/ublkb5"
     "6|10.0.0.6:6000|115.145.173.125:6000|nqn.2016-06.io.spdk:node6|/dev/ublkb6"

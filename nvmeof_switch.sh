@@ -52,7 +52,8 @@ esac
 RDMA_ADDR="${RDMA_ADDR:-10.0.0.91}"
 TCP_PORT="${TCP_PORT:-4421}"
 RDMA_PORT="${RDMA_PORT:-${PORT:-4420}}"
-QUEUES="${QUEUES:-8}"
+# QUEUES="${QUEUES:-8}"
+QUEUES="${QUEUES:-1}"
 ALL=0
 STATE_FILE="${STATE_FILE:-/var/lib/nvmeof_switch.nqn}"
 NQN_SRC=""
@@ -198,7 +199,7 @@ switch_to() {
     seen="$(nvme discover -t "$target" -a "$addr" -s "$port" 2>/dev/null |
             awk '/^subnqn:/ {print $2}' || true)"
     if ! printf '%s\n' "$seen" | grep -qx "$NQN"; then
-        echo "target $addr:$PORT ($target) 에서 보이는 NQN:" >&2
+        echo "target $addr:$port ($target) 에서 보이는 NQN:" >&2
         printf '%s\n' "$seen" | grep -v '^$' | sed 's/^/  /' >&2
         die "$NQN 이 $target 으로 노출되지 않는다. 아무것도 끊지 않았다. (스토리지: nvmet_tcp_port.sh up)"
     fi

@@ -32,19 +32,6 @@
 namespace nvmeof_raft {
 
 namespace {
-/* Apply 한 번이 만든 엔트리들의 결과를 모으는 상자.
- * result_sink는 apply_pending 안에서 s.mu를 잡은 채로 호출되므로
- * (원본 Go도 채널 send를 s.mu 안에서 한다) 절대 블록하면 안 된다 --
- * 여기서는 뮤텍스로 감싼 push만 한다. */
-struct ApplyCollector {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::vector<uint8_t> last_result;
-    std::string error;
-    size_t received = 0;
-    size_t expected = 0;
-};
-
 /* 원본 backpressure: "reject early with a retry-after instead of
  * blocking the caller indefinitely in Apply()" */
 constexpr int kBusyRetryAfterMs = 5;
@@ -54,40 +41,118 @@ constexpr int kBusyRetryAfterMs = 5;
  * 타임아웃 후 busy로 돌려보낸다. */
 constexpr int kRingWaitMs = 200;
 
-/* 커밋 신호를 기다릴 때의 CV 폴링 주기. 신호를 놓쳐도 이 주기로 다시
- * 조건을 확인한다. */
+/* 동기 apply 가 완료를 기다릴 때 리더 상실·종료를 확인하는 주기 (예전 커밋 신호 대기와 같은 값).
+ * 평소에는 완료 알림 한 번에 깨어나고, 이 주기는 리더를 잃었을 때만 돈다. */
 constexpr int kCommitPollMs = 20;
 
-/* 마지막 엔트리의 apply 결과(collector)를 기다리는 상한.
- * advance_commit_index -> apply_pending은 별도 스레드라 짧은 지연이 있다. */
-constexpr int kResultWaitMs = 200;
+/* persist 워커가 마지막 묶음을 처리한 뒤 잠들기 전에 다음 알림을 스핀으로 기다리는 시간.
+ * apply 워커(kApplySpinUs)와 같은 근거, 같은 값: 부하 중에는 잠들지 않아 폴러 -> persist 워커
+ * 넘김에 cv 깨어남 지연이 붙지 않는다. 한가하면 잠든다. */
+constexpr int kPersistSpinUs = 1000;
+
+int64_t ns_since_epoch(clock_type::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
 
 } /* anonymous namespace */
 
+/* 요청 하나 (그룹 커밋 단위). 힙(shared_ptr)에 둔다: 큐, 엔트리의 result_sink, 진행 중 목록이
+ * 이 객체를 잡는다. 동기 요청은 요청 스레드가 기다리고(done 없음), 비동기 요청(폴러)은 아무도
+ * 기다리지 않고 완료 시 done 이 응답을 보낸다. */
 struct GcReq {
-    std::vector<std::vector<uint8_t>> *commands;
-    std::shared_ptr<ApplyCollector> collector;
-    std::shared_ptr<EntryCommitSignal> last_signal;
+    std::vector<std::vector<uint8_t>> commands;   // 대표가 엔트리로 옮긴다
+    Server::ApplyDone done;                       // 비동기 요청만. gc_finish 가 한 번 부른다
+    bool timed = false;
+    clock_type::time_point t_enter{};
+    std::shared_ptr<ReplSink> sink;               // timed 요청만 (묶음 맨 앞 요청의 것을 쓴다)
+    int64_t nvme_ns = 0;                          // 대표가 채움 (묶음의 persist 시간)
+    clock_type::time_point t_repl{};              // 대표가 채움 (묶음의 AE 발사 시각)
+    int64_t fsync_end_ns = 0;                     // 대표가 채움 (묶음의 late fdatasync 끝, epoch ns)
+    std::string error;                            // commit_batch_locked 실패 (묶음 전원 같은 값)
+    bool busy = false;
 
-    /* 비대표는 mu 대신 자기 m/cv에서 기다린다. done/become_rep은 m으로 보호한다.
-     * done은 gc_wake_members(mu 밖)에서만 true가 된다 -- 성공한 묶음은 대표의 fdatasync 뒤에. */
+    /* 완료 조건 2개: (1) 마지막 엔트리의 apply 결과 (apply 워커, result_sink)
+     *               (2) 묶음의 리더 로그 fdatasync (대표).
+     * 둘째를 채운 쪽이 gc_finish 를 부른다. 실패·리더 상실은 셈 없이 바로 끝낸다. */
+    std::atomic<int> remaining{2};
+    std::atomic<bool> finished{false};
+    std::mutex res_mu;
+    ApplyResult applied;                          // result_sink 가 채운다
+
+    /* 동기 요청 스레드의 대기 (m 으로 보호): 대표 지명 또는 완료 */
     std::mutex m;
     std::condition_variable cv;
-
-    bool done = false; // mu 밖에서 true로 바뀜.
-    bool busy = false;
-    bool become_rep = false;  // "다음 대표는 너다" (이전 대표가 지명)
-
-    std::string error;
-    
-    int64_t nvme_ns = 0;      // 대표가 채움 (묶음 전체의 persist 시간)
+    bool become_rep = false;
+    bool completed = false;
+    ApplyResult out;                              // gc_finish 가 채운다
+    bool out_busy = false;
+    ApplyTimings out_t{};
 };
 
+/* 요청을 끝낸다 (정확히 한 번). s.mu 없이 부른다. err 가 있으면 그것이 결과다.
+ * 비동기 요청은 done 을 부르고, 동기 요청은 기다리는 스레드를 깨운다. */
+static void gc_finish(Server *s, const std::shared_ptr<GcReq> &r, const std::string *err) {
+    if (r->finished.exchange(true)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> g(s->inflight_mu);
+        s->inflight_applies.erase(r.get());
+    }
+    ApplyResult out;
+    bool busy = false;
+    if (err != nullptr) {
+        out.error = *err;
+    } else if (!r->error.empty()) {
+        out.error = r->error;
+        busy = r->busy;
+    } else {
+        std::lock_guard<std::mutex> g(r->res_mu);
+        out = r->applied;
+    }
+
+    /* apply_timed 분해 -- **c=1 측정 전제**: 요청 하나가 곧 묶음이라 sink 에 이 요청의 AE 표본이
+     * 쌓이고, 커밋 시각(prof.last_commit_ns)도 이 요청의 것이다. c>1 은 근사. */
+    ApplyTimings t{};
+#if RAFT_TIMING
+    if (r->timed && r->sink != nullptr && out.error.empty()) {
+        ApplyWalls walls;
+        walls.nvme_ns = r->nvme_ns;
+        walls.pre_repl_ns = ns_since_epoch(r->t_repl) - ns_since_epoch(r->t_enter);
+        const int64_t commit_ns = s->prof.last_commit_ns.load();
+        walls.replicate_ns = commit_ns - ns_since_epoch(r->t_repl);
+        walls.sync_tail_ns = timings_clamp0(r->fsync_end_ns - commit_ns);
+        walls.t_repl_ns = ns_since_epoch(r->t_repl);
+        derive_apply_timings(walls, r->sink.get(), s->prof, t);
+    }
+#endif
+    t.total_ns = ns_since_epoch(clock_type::now()) - ns_since_epoch(r->t_enter);
+
+    if (r->done) {
+        r->done(out, busy, r->timed ? &t : nullptr);
+    }
+    {
+        std::lock_guard<std::mutex> g(r->m);
+        r->out = std::move(out);
+        r->out_busy = busy;
+        r->out_t = t;
+        r->completed = true;
+    }
+    r->cv.notify_one();
+}
+
+/* 완료 조건 하나를 채운다. 마지막이면 끝낸다. */
+static void gc_complete_one(Server *s, const std::shared_ptr<GcReq> &r) {
+    if (r->remaining.fetch_sub(1) == 1) {
+        gc_finish(s, r, nullptr);
+    }
+}
+
 static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk, 
-                                std::vector<GcReq *> &batch,
+                                std::vector<std::shared_ptr<GcReq>> &batch,
                                 const std::shared_ptr<ReplSink> &sink) {
     auto fail = [&](const std::string &err, bool busy) {
-        for (GcReq *r : batch) { 
+        for (auto &r : batch) {
             r->error = err;
             r->busy = busy;
             // r->done = true;
@@ -101,8 +166,8 @@ static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk,
 
     if (batch.size() > 1) {
         std::vector<size_t> sizes;
-        for (GcReq *r : batch) {
-            for (const auto &c : *r->commands) { sizes.push_back(c.size()); }
+        for (auto &r : batch) {
+            for (const auto &c : r->commands) { sizes.push_back(c.size()); }
         }
         if (!s->can_write_sizes(sizes)) {
             {
@@ -115,7 +180,7 @@ static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk,
         }
     }
 
-    const auto &cmds0 = *batch[0]->commands;
+    const auto &cmds0 = batch[0]->commands;
     if (!s->can_write_all(cmds0)) {
         bool ok  = s->ring_not_full.wait_for(
             lk, std::chrono::milliseconds(kRingWaitMs),
@@ -140,30 +205,30 @@ static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk,
     const uint64_t saved_tail_slot = s->ring.tail_slot;
 
     size_t total_n = 0;
-    for (GcReq *r : batch) {
-        auto &cmds = *r->commands;
+    for (auto &r : batch) {
+        auto &cmds = r->commands;
         const size_t n = cmds.size();
-        auto collector = r->collector;
         for (size_t i = 0; i < n; i++) {
             Entry e;
             e.term = s->raft.current_term;
             e.command = std::move(cmds[i]);
             bool is_last = (i + 1 == n);
-            e.result_sink = [collector, is_last](ApplyResult res) {
+            /* apply 워커가 s.mu 밖에서 부른다 (apply_pending 의 SinkFlusher). 엔트리는 순서대로
+             * apply 되므로 마지막 엔트리 결과가 오면 이 요청의 엔트리는 모두 apply 된 것이다. */
+            e.result_sink = [s, r, is_last](ApplyResult res) {
                 {
-                    std::lock_guard<std::mutex> clk(collector->mu);
-                    collector->received++;
-                    if (!res.error.empty() && collector->error.empty()) {
-                        collector->error = res.error;
+                    std::lock_guard<std::mutex> g(r->res_mu);
+                    if (!res.error.empty() && r->applied.error.empty()) {
+                        r->applied.error = res.error;
                     }
-
                     if (is_last) {
-                        collector->last_result = std::move(res.result);
+                        r->applied.result = std::move(res.result);
                     }
                 }
-                collector->cv.notify_all();
+                if (is_last) {
+                    gc_complete_one(s, r);   /* 완료 조건 (1) */
+                }
             };
-            if (is_last) { r->last_signal = e.committed; }
             s->raft.log.push_back(std::move(e));
             s->ring.tail_log_index++;
         }
@@ -247,9 +312,8 @@ static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk,
         }
     }
 
-    for (GcReq *r : batch) { 
+    for (auto &r : batch) {
         r->nvme_ns = nvme_ns;
-        // r->done = true;
     }
 }
 
@@ -257,15 +321,31 @@ static void commit_batch_locked(Server *s, std::unique_lock<std::mutex> &lk,
  * 이 묶음의 AE·fdatasync 와 겹쳐 바로 시작된다.
  * 대표 권한(gc_has_rep)은 큐가 비어 있지 않으면 true로 유지한 채 큐 맨 앞 요청에게 넘기고,
  * 비어 있으면 false로 푼다. 두 판단은 gc_mu 안에서 이뤄져 새 요청의 선출과 틈이 생기지 않는다. */
+/* persist 워커를 깨운다 (raft_state.h persist_notify_*) */
+static void wake_persist_worker(Server *s) {
+    {
+        std::lock_guard<std::mutex> g(s->workers.persist_notify_mu);
+        s->workers.persist_notify_pending = true;
+    }
+    s->workers.persist_notify_cv.notify_one();
+}
+
 static void gc_pass_rep(Server *s) {
-    GcReq *next = nullptr;
+    std::shared_ptr<GcReq> next;
+    bool wake_persist = false;
     {
         std::lock_guard<std::mutex> gcl(s->gc_mu);
-        if (!s->gc_queue.empty()) {
+        if (!s->gc_queue.empty() && !s->gc_queue.front()->done) {
             next = s->gc_queue.front();
         } else {
+            /* 큐가 비었거나 맨 앞이 비동기 요청(기다리는 스레드가 없다)이면 대표 권한을 놓는다.
+             * 비동기 요청이 남아 있으면 persist 워커가 가져가도록 깨운다. */
             s->gc_has_rep = false;
+            wake_persist = !s->gc_queue.empty();
         }
+    }
+    if (wake_persist) {
+        wake_persist_worker(s);
     }
     if (next != nullptr) {
         std::lock_guard<std::mutex> g(next->m);
@@ -274,267 +354,278 @@ static void gc_pass_rep(Server *s) {
     }
 }
 
-/* (b) 묶음 구성원 깨우기. 대표가 리더 로그 fdatasync 를 마친 뒤에 호출한다 -- late sync
- * (6bf3b1c)의 fdatasync 를 요청마다가 아니라 묶음당 한 번으로 하기 위해서다. 구성원은 이
- * 알림 전까지 자고 있으므로, 깨어나면 자기 엔트리가 이미 flush 된 상태다.
- * 실패한 묶음(commit_batch_locked 오류)은 flush 할 것이 없어 sync_err 없이 바로 부른다.
- * sync_err 가 있으면 구성원에게 오류로 전한다. */
-static void gc_wake_members(std::vector<GcReq *> &batch, GcReq *self,
-                            const std::string &sync_err) {
-    for (GcReq *r : batch) {
-        if (r == self) {
-            continue;   /* 대표 자신은 기다리지 않는다 */
-        }
-        /* notify는 r->m을 쥔 채로 한다: r의 스레드가 먼저 반환해 req(cv 포함)를 파괴하지 못하게 */
-        std::lock_guard<std::mutex> g(r->m);
-        if (!sync_err.empty() && r->error.empty()) {
-            r->error = "leader fdatasync failed: " + sync_err;
-        }
-        r->done = true;
-        r->cv.notify_one();
-    }
-}
-
-/* ============================================================
- * apply_internal: apply와 apply_timed의 공통 본문.
- * timings != nullptr이면 ReplSink를 붙여 구간을 분해한다.
- * ============================================================ */
-static ApplyResult apply_internal(Server *s,
-                                   std::vector<std::vector<uint8_t>> &commands,
-                                   ApplyTimings *timings,
-                                   bool *out_busy) {
-#if RAFT_TIMING
-    /* LHandler의 시작점: AE를 보내기 전까지(t_repl) 리더가 쓴 시간 전부 --
-     * 그룹 커밋 큐 대기, mu 대기, 부기, persist -- 를 이 시각부터 잰다. */
-    const auto t_enter = clock_type::now();
-#endif
-    ApplyResult out;
-    if (out_busy != nullptr) {
-        *out_busy = false;
-    }
-    if (commands.empty()) {
-        return out;   /* 빈 요청은 성공 처리 (원본과 동일) */
-    }
-
-    /* ReplSink는 timed 경로에서만 할당 (원본: "non-timed Apply passes
-     * nil and goroutines skip the push"). RAFT_TIMING=0이면 항상 nullptr --
-     * 분해에 쓸 샘플이 없으므로 할당도 하지 않는다. */
-    /* [수정-7] ReplSink는 반드시 힙에 둔다 (스택에 두면 AE 워커가 죽은
-     * 프레임을 건드린다) -- DECISIONS.md D7 */
-#if RAFT_TIMING
-    std::shared_ptr<ReplSink> sink =
-        (timings != nullptr) ? std::make_shared<ReplSink>(s->raft.cluster.size() - 1) : nullptr;
-#else
-    std::shared_ptr<ReplSink> sink;
-#endif
-
-    auto collector = std::make_shared<ApplyCollector>();
-    std::shared_ptr<EntryCommitSignal> last_signal;
-    size_t n = commands.size();
-    collector->expected = n;
-
-    // [Group Commit]
-    GcReq req;
-    req.commands = &commands;
-    req.collector = collector;
-
-    bool is_rep = false;
+/* 대표가 묶음 하나를 처리한다: 모으기 -> persist (commit_batch_locked) -> 다음 대표 지명 ->
+ * AE 트리거 1번 -> 리더 로그 fdatasync 1번. head 는 이 묶음의 맨 앞 요청이다 (동기 대표는
+ * 자기 요청, 폴러는 큐 맨 앞). 구성원을 따로 깨우지 않는다 -- 각 요청은 완료 조건이 다 차면
+ * gc_finish 가 끝낸다. 호출자는 gc_has_rep(대표 권한)를 쥐고 있어야 한다. */
+static void gc_run_batch(Server *s, const std::shared_ptr<GcReq> &head) {
+    std::vector<std::shared_ptr<GcReq>> batch;
+    batch.push_back(head);
     {
         std::lock_guard<std::mutex> gcl(s->gc_mu);
-        s->gc_queue.push_back(&req);
-        if(!s->gc_has_rep) {
-            s->gc_has_rep = true;
-            is_rep = true;
+        auto it = std::find(s->gc_queue.begin(), s->gc_queue.end(), head);
+        if (it != s->gc_queue.end()) {
+            s->gc_queue.erase(it);
+        }
+
+        auto bytes_of = [](const GcReq &r) {
+            size_t b = 0;
+            for (const auto &c : r.commands) {
+                b += c.size();
+            }
+            return b;
+        };
+
+        size_t bytes = bytes_of(*head);
+        while (!s->gc_queue.empty() && batch.size() < s->gc_max_reqs) {
+            std::shared_ptr<GcReq> nx = s->gc_queue.front();
+            size_t nb = bytes_of(*nx);
+            if (bytes + nb > s->gc_max_bytes) {
+                break;
+            }
+            batch.push_back(nx);
+            bytes += nb;
+            s->gc_queue.pop_front();
         }
     }
 
-    if(!is_rep) {
-        std::unique_lock<std::mutex> w(req.m);
-        req.cv.wait(w, [&] { return req.done || req.become_rep; } );
-        is_rep = !req.done;
-    }
-    // [Group Commit]
+    /* 분해 표본은 묶음 맨 앞 요청의 sink 에만 쌓인다 (c=1 측정에서는 요청 하나가 곧 묶음이다) */
+    const std::shared_ptr<ReplSink> sink = head->sink;
 
-
-    /* ---- Lock A ---- */
-    // [Group Commit]
-    std::vector<GcReq *> batch;   /* 대표만 채운다. fdatasync 뒤 구성원을 깨울 때 다시 쓴다 */
-    if (is_rep) {
+    /* ---- Lock A: persist ---- */
+    {
         std::unique_lock<std::mutex> lk(s->mu);
-
-        batch.push_back(&req);
-        {
-            std::lock_guard<std::mutex> gcl(s->gc_mu);
-            auto it = std::find(s->gc_queue.begin(), s->gc_queue.end(), &req);
-            if (it != s->gc_queue.end()) {
-                s->gc_queue.erase(it);
-            }
-
-            auto bytes_of = [](const GcReq &r) {
-                size_t b = 0;
-                for (const auto &c : *r.commands) {
-                    b += c.size();
-                }
-                return b;
-            };
-
-            size_t bytes = bytes_of(req);
-            while (!s->gc_queue.empty() && batch.size() < s->gc_max_reqs) {
-                GcReq *nx = s->gc_queue.front();
-                size_t nb = bytes_of(*nx);
-                if (bytes + nb > s->gc_max_bytes) {
-                    break;
-                }
-                batch.push_back(nx);
-                bytes += nb;
-                s->gc_queue.pop_front();
-            }
-        }
         try {
             commit_batch_locked(s, lk, batch, sink);
         } catch (const std::exception &e) {
-            for (GcReq *r : batch) {
+            for (auto &r : batch) {
                 if (r->error.empty()) {
                     r->error = std::string("internal error: ") + e.what();
                 }
             }
         }
         /* [Push Integration] push 대기의 기준점. mu 를 놓기 **전에** 남긴다. push 가 이
-         * 시각 전에 끝났으면 대기는 0 이다. 묶음에 요청이 여러 개면 대표의 sink 에만
-         * 기록된다 (C=1 측정에서는 요청 하나가 곧 대표다). */
+         * 시각 전에 끝났으면 대기는 0 이다. */
 #if RAFT_TIMING
         if (sink != nullptr) {
             sink->set_repl_start(clock_type::now());
         }
 #endif
+    }
+    gc_pass_rep(s);   /* 다음 묶음은 이 묶음의 AE·fdatasync 와 겹쳐 시작될 수 있다 */
 
-        lk.unlock();
-        gc_pass_rep(s);
-        /* commit_batch_locked 의 실패(fail())는 묶음 전원에게 같은 오류를 넣는다 -- 대표의
-         * req.error 가 곧 묶음의 성패다. 실패 묶음은 flush 할 것이 없으니 바로 깨운다. */
-        if (!req.error.empty()) {
-            gc_wake_members(batch, &req, "");
+    /* commit_batch_locked 의 실패(fail())는 묶음 전원에게 같은 오류를 넣는다 */
+    if (!head->error.empty()) {
+        for (auto &r : batch) {
+            gc_finish(s, r, nullptr);
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> g(s->inflight_mu);
+        for (auto &r : batch) {
+            s->inflight_applies.emplace(r.get(), r);
         }
     }
-
-    if (!req.error.empty()) {
-        if (req.busy && out_busy != nullptr) {
-            *out_busy = true;
-        }
-        out.error = req.error;
-        return out;
-    }
-    last_signal = req.last_signal;
-#if RAFT_TIMING
-    const int64_t nvme_ns = req.nvme_ns;
-#endif
-    // [Group Commit]
-
-    /* ---- 복제 ---- */
-#if RAFT_TIMING
-    auto t_repl = clock_type::now();
-    const int64_t pre_repl_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        t_repl - t_enter).count();
-#endif
-    /* AE 트리거도 묶음당 한 번: 대표만 한다. 대표는 묶음 전체를 persist 한 뒤 부르므로 AE 워커는
-     * 깨어나면 묶음 끝까지 보낸다. 구성원이 다시 부르면 워커의 pending 만 다시 세워, 지금 회차가
-     * 끝난 뒤 보낼 것 없는 회차(빈 AE)가 한 번 더 돌 수 있다. */
-    if (is_rep) {
-        try {
-            s->append_entries(sink);   /* shared_ptr 복사가 워커에게 전달된다 */
-        } catch (const std::exception &e) {
-            /* 대표가 여기서 빠지면 아래 gc_wake_members 에 닿지 못해 구성원이 영원히 잔다 */
-            gc_wake_members(batch, &req, std::string("append_entries: ") + e.what());
-            throw;
-        }
+    const auto t_repl = clock_type::now();
+    for (auto &r : batch) {
+        r->t_repl = t_repl;
     }
 
-    /* 리더 로그 flush 는 AE 뒤 (late sync, 6bf3b1c). 묶음당 한 번: 대표만 하고, 끝난 뒤
-     * 구성원을 깨운다 (gc_wake_members). 구성원은 깨어난 뒤 여기를 지나도 is_rep 가
-     * false 라 flush 하지 않는다 -- 예전에는 구성원마다 같은 파일에 fdatasync 를 했다. */
-    if (is_rep) {
-        std::string sync_err;
+    /* ---- 복제: AE 트리거는 묶음당 한 번 ---- */
+    std::string err;
+    try {
+        s->append_entries(sink);   /* shared_ptr 복사가 워커에게 전달된다 */
+    } catch (const std::exception &e) {
+        err = std::string("append_entries: ") + e.what();
+    }
+    /* 리더 로그 flush 는 AE 뒤 (late sync, 6bf3b1c), 묶음당 한 번 */
+    if (err.empty()) {
         try {
             s->io.cached_fd->fdatasync();
+#if RAFT_TIMING
+            const int64_t fs_end = ns_since_epoch(clock_type::now());
+            for (auto &r : batch) {
+                r->fsync_end_ns = fs_end;
+            }
+#endif
         } catch (const std::exception &e) {
-            sync_err = e.what();
-        }
-        gc_wake_members(batch, &req, sync_err);
-        if (!sync_err.empty()) {
-            throw std::runtime_error(sync_err);   /* 예전과 같다: 대표의 RPC 오류 */
+            err = std::string("leader fdatasync failed: ") + e.what();
         }
     }
+    for (auto &r : batch) {
+        if (err.empty()) {
+            gc_complete_one(s, r);   /* 완료 조건 (2) */
+        } else {
+            gc_finish(s, r, &err);
+        }
+    }
+}
 
-    {
-        /* 주의: last_signal->mu를 잡은 상태에서 s.mu를 잡으면 안 된다.
-         * advance_commit_index는 s.mu를 잡은 채로 signal_committed()가
-         * committed->mu를 잡으므로(s.mu -> committed->mu), 여기서
-         * committed->mu -> s.mu 순서로 잡으면 락 순서 역전으로 데드락이
-         * 난다. 그래서 신호 확인과 리더십 확인을 분리한다. */
-        for (;;) {
-            bool signaled = false;
-            {
-                std::unique_lock<std::mutex> clk(last_signal->mu);
-                if (!last_signal->signaled) {
-                    last_signal->cv.wait_for(clk, std::chrono::milliseconds(kCommitPollMs));
-                }
-                signaled = last_signal->signaled;
-            }
-            if (signaled) {
-                break;
-            }
-            /* 여기서는 어떤 락도 안 잡고 있다 */
-            if (s->done.load()) {
-                out.error = "server shutting down";
-                return out;
-            }
-            if (!s->is_leader()) {
-                out.error = "leadership lost before commit";
-                return out;
-            }
-        }
-    }
+static std::shared_ptr<GcReq> gc_new_req(Server *s, std::vector<std::vector<uint8_t>> &&commands,
+                                         bool timed) {
+    auto r = std::make_shared<GcReq>();
+    r->t_enter = clock_type::now();
+    r->commands = std::move(commands);
+    r->timed = timed;
+    /* [수정-7] ReplSink는 반드시 힙에 둔다 (스택에 두면 AE 워커가 죽은 프레임을 건드린다)
+     * -- DECISIONS.md D7. timed 경로에서만, RAFT_TIMING=1 일 때만 할당한다. */
 #if RAFT_TIMING
-    int64_t replicate_ns = elapsed_ns(t_repl);
-#endif
-
-    /* apply_pending이 상태머신에 반영하고 result_sink를 호출한다.
-     * committed 신호는 advance_commit_index가, apply는 apply 워커가
-     * 하므로 둘 사이에 짧은 지연이 있을 수 있다 -- 마지막 엔트리의
-     * 결과가 도착할 때까지만 짧게 기다린다. */
-    /* [수정-6] 조건변수로 기다린다. 락을 쥔 채 sleep하면 s.mu까지 함께
-     * 묶여 노드 전체가 정지한다 (224ms -> 2.9ms) -- DECISIONS.md D6 */
-    {
-        auto deadline = clock_type::now() + std::chrono::milliseconds(kResultWaitMs);
-        std::unique_lock<std::mutex> clk(collector->mu);
-        collector->cv.wait_until(clk, deadline,
-            [&]() { return collector->received >= n; });
+    if (timed) {
+        r->sink = std::make_shared<ReplSink>(s->raft.cluster.size() - 1);
     }
-
-    {
-        std::lock_guard<std::mutex> clk(collector->mu);
-        out.result = collector->last_result;
-        if (!collector->error.empty()) {
-            out.error = collector->error;
-        }
-    }
-
-#if RAFT_TIMING
-    if (timings == nullptr) {
-        return out;
-    }
-
-    /* 항등식 계산은 순수 산술이므로 분리해 뒀다 (위 derive_apply_timings) */
-    ApplyWalls walls;
-    walls.nvme_ns = nvme_ns;
-    walls.pre_repl_ns = pre_repl_ns;
-    walls.replicate_ns = replicate_ns;
-    derive_apply_timings(walls, sink.get(), s->prof, *timings);
 #else
-    (void)timings;   /* 분해 항은 0으로 남고, apply_timed가 Total만 채운다 */
+    (void)s;
 #endif
+    return r;
+}
 
-    return out;
+/* ============================================================
+ * apply_internal: 동기 apply / apply_timed (TCP 연결 스레드, 승격된 RDMA 연결).
+ *
+ * 요청 스레드는 완료(apply 결과 + 묶음 fdatasync)에 한 번 깨어난다. 큐 맨 앞에서 대표로
+ * 지명되면 묶음 하나를 처리한 뒤 같은 방식으로 기다린다. 대표 지명은 아직 묶음에 안 든
+ * 요청에게만 가므로 한 스레드가 묶음을 처리하는 것은 최대 한 번이다.
+ * 분해(timings)는 c=1 측정 전제 (gc_finish 주석).
+ * ============================================================ */
+static ApplyResult apply_internal(Server *s,
+                                   std::vector<std::vector<uint8_t>> &commands,
+                                   ApplyTimings *timings,
+                                   bool *out_busy) {
+    if (out_busy != nullptr) {
+        *out_busy = false;
+    }
+    if (commands.empty()) {
+        return ApplyResult{};   /* 빈 요청은 성공 처리 (원본과 동일) */
+    }
+
+    auto req = gc_new_req(s, std::move(commands), timings != nullptr);
+
+    // [Group Commit]
+    bool is_rep = false;
+    {
+        std::lock_guard<std::mutex> gcl(s->gc_mu);
+        s->gc_queue.push_back(req);
+        if (!s->gc_has_rep) {
+            s->gc_has_rep = true;
+            is_rep = true;
+        }
+    }
+
+    for (;;) {
+        if (is_rep) {
+            is_rep = false;
+            gc_run_batch(s, req);
+        }
+        std::unique_lock<std::mutex> w(req->m);
+        req->cv.wait_for(w, std::chrono::milliseconds(kCommitPollMs),
+                         [&] { return req->completed || req->become_rep; });
+        if (req->completed) {
+            break;
+        }
+        if (req->become_rep) {
+            req->become_rep = false;
+            is_rep = true;
+            continue;
+        }
+        w.unlock();   /* 아래는 락 없이 (is_leader 가 s->mu 를 잡는다) */
+        if (s->done.load()) {
+            static const std::string kShutdown = "server shutting down";
+            gc_finish(s, req, &kShutdown);
+        } else if (!s->is_leader()) {
+            static const std::string kLost = "leadership lost before commit";
+            gc_finish(s, req, &kLost);
+        }
+    }
+    // [Group Commit]
+
+    std::lock_guard<std::mutex> g(req->m);
+    if (out_busy != nullptr && req->out_busy) {
+        *out_busy = true;
+    }
+    if (timings != nullptr) {
+        *timings = req->out_t;   /* total_ns 는 apply_timed 가 다시 채운다 */
+    }
+    return req->out;
+}
+
+/* ============================================================
+ * 비동기 apply (RDMA 폴러). 선언부 주석은 raft_server.h.
+ * ============================================================ */
+void Server::apply_submit(std::vector<std::vector<uint8_t>> &&commands, bool timed, ApplyDone done) {
+    auto req = gc_new_req(this, std::move(commands), timed);
+    req->done = std::move(done);
+    if (req->commands.empty()) {   /* 빈 요청은 성공 처리 (동기와 같다) */
+        gc_finish(this, req, nullptr);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> gcl(gc_mu);
+        gc_queue.push_back(std::move(req));
+    }
+    gc_submitted.store(true, std::memory_order_release);   /* 바퀴 끝 apply_kick 이 persist 워커를 깨운다 */
+}
+
+void Server::apply_kick() {
+    if (gc_submitted.exchange(false, std::memory_order_acq_rel)) {
+        wake_persist_worker(this);
+    }
+}
+
+/* persist 워커: 큐에 요청이 있고 대표가 없으면 대표 권한을 잡고 묶음을 처리한다
+ * (gc_run_batch: pwrite -> AE -> fdatasync, 이 순서가 이 스레드 안에서 지켜진다). 처리하는 동안
+ * 폴러가 받은 요청은 큐에 쌓여 다음 묶음이 된다. 동기 대표(TCP 연결 스레드)가 권한을 쥐고
+ * 있으면 그 대표가 처리하고, 권한을 놓을 때 비동기 요청이 남았으면 이 워커를 깨운다. */
+void Server::persist_worker_loop() {
+    auto spin_until = clock_type::time_point{};
+    while (true) {
+        while (!workers.persist_notify_pending.load(std::memory_order_acquire) && !done.load() &&
+               clock_type::now() < spin_until) {
+            __builtin_ia32_pause();   /* SMT 형제 스레드에 발행 슬롯을 양보 */
+        }
+        {
+            std::unique_lock<std::mutex> lk(workers.persist_notify_mu);
+            workers.persist_notify_cv.wait_for(lk, std::chrono::milliseconds(50),
+                [this]() { return workers.persist_notify_pending || done.load(); });
+            workers.persist_notify_pending = false;
+        }
+        if (done.load()) {
+            return;
+        }
+        bool worked = false;
+        for (;;) {
+            std::shared_ptr<GcReq> head;
+            {
+                std::lock_guard<std::mutex> gcl(gc_mu);
+                if (gc_has_rep || gc_queue.empty()) {
+                    break;
+                }
+                gc_has_rep = true;
+                head = gc_queue.front();
+            }
+            gc_run_batch(this, head);
+            worked = true;
+        }
+        if (worked) {
+            spin_until = clock_type::now() + std::chrono::microseconds(kPersistSpinUs);
+        }
+    }
+}
+
+void Server::fail_inflight_applies(const std::string &err) {
+    std::vector<std::shared_ptr<GcReq>> v;
+    {
+        std::lock_guard<std::mutex> g(inflight_mu);
+        if (inflight_applies.empty()) {
+            return;
+        }
+        for (auto &kv : inflight_applies) {
+            v.push_back(kv.second);
+        }
+    }
+    for (auto &r : v) {
+        gc_finish(this, r, &err);
+    }
 }
 
 ApplyResult Server::apply(const std::vector<std::vector<uint8_t>> &commands, bool *out_busy) {

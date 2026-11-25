@@ -272,9 +272,10 @@ void Server::append_entries_worker(int fi, [[maybe_unused]] ReplSink *sink, bool
          *  device via PBA copy; follower loads it lazily at apply time." */
         const bool normal_mode = (replication_mode == ReplicationMode::Normal);
         std::vector<EntryMeta> metas;
+        std::vector<std::pair<size_t, uint64_t>> disk_reads;   /* mu 밖에서 읽을 엔트리 (아래 lockB 뒤) */
         if (len_entries > 0) {
             try {
-                metas = build_entry_metas_locked(next, len_entries, normal_mode);
+                metas = build_entry_metas_locked(next, len_entries, normal_mode, &disk_reads);
             } catch (const std::exception &) {
                 /* 정상경로에서 자기 링 읽기(read_entry_direct)가 실패했다. Leader-Side
                  * 복사 실패와 같은 fail-soft: 이번 회차는 버리고 다음 라운드에 재시도.
@@ -336,6 +337,26 @@ void Server::append_entries_worker(int fi, [[maybe_unused]] ReplSink *sink, bool
         }
 
         mu.unlock();   /* "lockB Finish" */
+
+        /* 늦은 팔로워: 메모리에서 지운 명령을 mu 밖에서 자기 링에서 읽는다. mu 안에서 읽으면
+         * 4MB AE 하나에 170~540ms 동안 커밋·persist·다른 팔로워 AE 가 모두 선다
+         * (2026-11-23 normal 16K c=32/64). 읽는 동안 슬롯이 덮이지 않는다: 이 팔로워는 inflight 라
+         * match 가 그대로고, do_slot_gc 는 min match 까지만 슬롯을 푼다. */
+        if (!disk_reads.empty()) {
+            try {
+                for (const auto &dr : disk_reads) {
+                    EntryMeta &m = req.entry_metas[dr.first];
+                    m.command = read_entry_direct(dr.second).entry.command;
+                    m.cmd_len = m.command.size();
+                }
+            } catch (const std::exception &) {
+                /* mu 안에서 읽던 때와 같은 fail-soft: 이번 회차는 버리고 다음 라운드에 재시도 */
+                mu.lock();
+                raft.cluster[static_cast<size_t>(fi)].inflight = false;
+                mu.unlock();
+                return;
+            }
+        }
 
         /* ---- Leader-Side replication (Server::ReplicationMode::LeaderSide,
          *  hpdc15dare 3.1.2와 동일 정책) ----
@@ -485,6 +506,9 @@ void Server::append_entries_worker(int fi, [[maybe_unused]] ReplSink *sink, bool
                 sample.storage_sync_ns = rsp.storage_sync_ns;
             }
             sample.ae_rt_ns = rt_ns;
+            /* 송신 시각: derive 가 t_repl 과의 차이(송신 전 구간)를 LHandler 로 보낸다 */
+            sample.send_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 t_rep.time_since_epoch()).count();
 
             /* 폴백용 "최근 값" (sink가 없을 때 derive_apply_timings가 읽는다) */
             prof.sample_ae_rt_ns.store(sample.ae_rt_ns);
@@ -574,8 +598,9 @@ void Server::append_entries_loop(int fi, AppendEntriesWorkerState *w) {
  *      next > match_index >= min_match 라 do_slot_gc가 아직 해제하지 않았다
  *   4. 아니면 no-op (빈 명령)
  * cmd_len은 실제로 실은 명령 길이다. 호출자가 mu를 보유한다. */
-std::vector<EntryMeta> Server::build_entry_metas_locked(uint64_t next, uint64_t len,
-                                                        bool with_payload) {
+std::vector<EntryMeta> Server::build_entry_metas_locked(
+        uint64_t next, uint64_t len, bool with_payload,
+        std::vector<std::pair<size_t, uint64_t>> *disk_reads) {
     std::vector<EntryMeta> metas(len);
     for (uint64_t k = 0; k < len; k++) {
         const uint64_t idx = next + k;
@@ -590,17 +615,28 @@ std::vector<EntryMeta> Server::build_entry_metas_locked(uint64_t next, uint64_t 
             m.cmd_len = cl;
             continue;
         }
+        bool need_read = false;
+        uint64_t read_slot = 0;
         if (!e.command.empty()) {
             m.command = e.command;   /* 버퍼 공유 (참조 카운트만, 바이트 복사 없음 -- CommandBytes) */
         } else if (e.ring_slot != 0) {
-            m.command = read_entry_direct(e.ring_slot).entry.command;
+            need_read = true;
+            read_slot = e.ring_slot;
         } else if (e.cmd_len > 0) {
             auto it = ring.log_slot_map.find(idx);
             if (it == ring.log_slot_map.end()) {
                 throw std::runtime_error("build_entry_metas_locked: no slot for applied entry " +
                                          std::to_string(idx));
             }
-            m.command = read_entry_direct(it->second.start).entry.command;
+            need_read = true;
+            read_slot = it->second.start;
+        }
+        if (need_read && disk_reads != nullptr) {
+            disk_reads->emplace_back(static_cast<size_t>(k), read_slot);   /* 호출자가 mu 밖에서 */
+            continue;
+        }
+        if (need_read) {
+            m.command = read_entry_direct(read_slot).entry.command;
         }
         m.cmd_len = m.command.size();
     }

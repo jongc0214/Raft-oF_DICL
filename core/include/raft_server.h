@@ -120,7 +120,7 @@ public:
     std::mutex mu;
 
     std::mutex gc_mu; // 그룹 커밋 상태 관리에 쓰이는 락
-    std::deque<GcReq *> gc_queue;
+    std::deque<std::shared_ptr<GcReq>> gc_queue;   // 요청은 힙에 둔다 (raft_apply.cpp GcReq)
     bool gc_has_rep = false; // gc_mu로 보호. true면 "지금 그룹 커밋 대표가 있다"는 의미 (대표 권한은 다음 요청에게 직접 넘긴다)
 
     size_t gc_max_reqs  = 32;           // 그룹 커밋 한 묶음의 최대 요청 수 (-gc-max-reqs)
@@ -277,8 +277,18 @@ public:
     void signal_committed_batch(
         std::vector<std::shared_ptr<EntryCommitSignal>> &sig);
 
-    void apply_pending();
+    /* 반환: 이번에 상태머신에 적용한 엔트리 수 (apply 워커가 스핀 여부를 정한다) */
+    size_t apply_pending();
     void do_slot_gc();
+
+    /* normal 모드 리더: apply 뒤에도 명령을 남겨 둔 엔트리 [apply_retain_lo, last_applied) 와 그
+     * 바이트 합 (s.mu 로 보호). 조금 늦은 팔로워의 AE 를 디스크(read_entry_direct, s.mu 안 O_DIRECT
+     * 읽기)가 아니라 메모리에서 채운다. 모든 팔로워가 받으면(gc_up_to) 또는 상한을 넘으면 오래된
+     * 것부터 release_retained_commands_locked 가 지운다 (raft_commit.cpp).
+     * 2026-11-19 normal c=32: 그 읽기가 31,748회 x 169us = 약 5.4s, AE 워커가 mu 를 쥔 채였다. */
+    uint64_t apply_retain_lo = 0;
+    size_t apply_retain_bytes = 0;
+    void release_retained_commands_locked();
 
     /* trim_log_locked: log 벡터 앞부분에서 이미 GC된(=모든 팔로워가 받고
      * 로컬에서 apply까지 끝난) 엔트리를 잘라낸다. s.mu를 잡고 호출해야
@@ -312,6 +322,27 @@ public:
     ApplyResult apply(std::vector<std::vector<uint8_t>> &&commands, bool *out_busy = nullptr);
     ApplyResult apply_timed(std::vector<std::vector<uint8_t>> &&commands,
                             ApplyTimings *out_timings, bool *out_busy = nullptr);
+
+    /* 비동기 apply (RDMA 폴러용, raft_apply.cpp).
+     * apply_submit: 요청을 그룹 커밋 큐에 넣고 바로 돌아온다. 결과가 나오면 done 을 정확히 한 번
+     *   부른다 -- apply 워커·폴러·main_loop 중 한 스레드에서, s.mu 없이. done 은 블록하면 안 된다.
+     *   응답 시점은 동기 apply 와 같다 (apply 결과 + 묶음 fdatasync 뒤).
+     *   t 는 timed 일 때만 non-null 이고 분해는 c=1 측정 전제다 (apply_internal 주석).
+     * apply_kick: 폴러가 매 바퀴 끝에 부른다. 이번 바퀴에 넣은 요청이 있으면 persist 워커를 깨운다.
+     *   묶음 처리(pwrite -> AE -> fdatasync)는 persist 워커가 한다 -- 폴러는 디스크를 기다리지
+     *   않고 바로 수신으로 돌아간다 (braft 의 disk_thread 와 같은 분리, 2026-11-19).
+     * persist_worker_loop: persist 워커 본체 (start() 가 띄운다). */
+    using ApplyDone = std::function<void(const ApplyResult &res, bool busy, const ApplyTimings *t)>;
+    void apply_submit(std::vector<std::vector<uint8_t>> &&commands, bool timed, ApplyDone done);
+    void apply_kick();
+    void persist_worker_loop();
+    std::atomic<bool> gc_submitted{false};   /* apply_submit 이 세우고 apply_kick 이 가져간다 */
+
+    /* 로그에 들어갔고 아직 끝나지 않은 요청을 모두 err 로 끝낸다. 비동기 요청은 기다리는 스레드가
+     * 없어 리더 상실을 스스로 알 수 없으므로 main_loop(리더가 아닐 때)와 stop() 이 부른다. */
+    void fail_inflight_applies(const std::string &err);
+    std::mutex inflight_mu;
+    std::unordered_map<GcReq *, std::shared_ptr<GcReq>> inflight_applies;
 
     /* ============================================================
      * 생명주기 (raft_lifecycle.cpp에서 정의)
@@ -369,9 +400,12 @@ public:
     /* AE에 실을 엔트리 메타 [next, next+len)을 만든다. with_payload(정상경로)면
      * 명령 바이트도 채운다 -- 메모리에 없으면(deferred, 또는 apply가 비운 엔트리)
      * 자기 링에서 read_entry_direct로 읽는다. 읽기 실패는 예외.
+     * disk_reads 를 주면 읽지 않고 (metas 위치, 머리 슬롯) 만 남긴다 -- 호출자가 mu 를
+     * 놓은 뒤 읽고 command·cmd_len 을 채운다 (append_entries_worker).
      * **호출자가 mu를 보유**해야 한다. (raft_append_entries.cpp) */
-    std::vector<EntryMeta> build_entry_metas_locked(uint64_t next, uint64_t len,
-                                                    bool with_payload);
+    std::vector<EntryMeta> build_entry_metas_locked(
+        uint64_t next, uint64_t len, bool with_payload,
+        std::vector<std::pair<size_t, uint64_t>> *disk_reads = nullptr);
 
     /* leaderPBAForRange, doPBACopy (raft_pba.cpp에서 정의) */
     struct PbaRangeResult { uint64_t pba_src; uint64_t nbytes; };

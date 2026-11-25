@@ -50,9 +50,19 @@ void wire_writev_all(int fd, struct iovec *iov, int iovcnt);
  * ============================================================ */
 constexpr size_t kWireReaderBufBytes = 64 * 1024;
 
+/* 이 프로세스의 TCP 클라이언트(rpc_invoke)가 응답을 기다릴 때 스핀하는 예산(µs).
+ * 0 = 스핀 없이 블로킹 recv, >0 = 그만큼 스핀 후 블로킹. 기본 2000.
+ * raft_client 만 0 으로 쓴다 -- raft_node 의 AE / blockcopy 호출은 기본값을 유지한다.
+ * 연결(코덱 생성) 전에 불러야 한다. RDMA 쪽은 rdma_set_client_spin_us. */
+void tcp_set_client_spin_us(int us);
+
 class WireReader {
 public:
     WireReader(int fd, int spin_us);
+
+    /* 이미 받아 둔 바이트로 버퍼를 채운다 (읽기 전에만). TCP 폴러가 연결을 전용 스레드로
+     * 넘길 때, 폴러가 받아 두고 아직 처리하지 않은 바이트를 이어 받게 한다. */
+    void prefill(const uint8_t *p, size_t n);
 
     /* len 바이트를 정확히 채운다. 연결 종료/에러/타임아웃이면 예외. */
     void read_exact(void *dst, size_t len);
@@ -121,6 +131,8 @@ private:
 class WireServerCodec {
 public:
     explicit WireServerCodec(int fd);
+    /* leftover: 이 연결에서 이미 받아 둔(아직 처리하지 않은) 바이트 -- WireReader::prefill */
+    WireServerCodec(int fd, const std::vector<uint8_t> &leftover);
 
     struct RequestHeader {
         std::string service_method;
@@ -145,6 +157,27 @@ private:
     uint32_t pending_body_len_ = 0;
     std::string pending_method_;
 };
+
+/* ============================================================
+ * TCP 폴러용 (net/src/raft_rpc_listener.cpp run_rpc_listener_polled)
+ * 폴러는 연결마다 블로킹 읽기를 할 수 없으므로, 받은 바이트에서 프레임을 직접 꺼내고
+ * 응답 프레임을 직접 쓴다. 형식은 WireServerCodec 과 같다.
+ * ============================================================ */
+struct WireRequestFrame {
+    std::string method;
+    uint64_t seq = 0;
+    std::vector<uint8_t> body;
+};
+
+/* p[0..n) 에서 요청 프레임 [method_len 2][method][seq 8][body_len 4][body] 하나를 꺼낸다.
+ * 완성된 프레임이 있으면 out 을 채우고 소비한 바이트 수를, 덜 왔으면 0 을 돌려준다.
+ * method 길이가 0 이면 예외 (WireServerCodec::read_request_header 와 같은 검사). */
+size_t wire_parse_request(const uint8_t *p, size_t n, WireRequestFrame &out);
+
+/* 응답 프레임 [seq 8][err_len 2][err][body_len 4][body] 를 fd 에 쓴다
+ * (WireServerCodec::write_response 와 같은 바이트). 호출자가 fd 별로 직렬화한다. */
+void wire_write_response(int fd, uint64_t seq, const std::string &error,
+                         const std::vector<uint8_t> &body);
 
 } /* namespace nvmeof_raft */
 

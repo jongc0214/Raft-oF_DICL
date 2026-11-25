@@ -91,7 +91,8 @@ BIN="${BIN:-$REPO/build}"
 
 ADDRS="${ADDRS:-$(source "$REPO/env.sh" >/dev/null 2>&1 && build_cluster "$ADDR_NET" >/dev/null 2>&1 && echo "$ADDRS")}"
 CLIENTS="${CLIENTS:-1 2 4 8 16 32 64}"
-SIZES="${SIZES:-4096}"
+SIZES="${SIZES:-16384}"
+# export SIZES="${SIZES:-256 1024 4096 16384 65536 262144}"
 ENTRY_META=32
 N="${N:-10000}"
 REPS="${REPS:-3}"
@@ -357,6 +358,7 @@ for size in $SWEEP_SIZES; do
             POINTS=$((POINTS + 1))
             run_point "$size" "$nc" "$rep" || FAILED=$((FAILED + 1))
         done
+        sleep 1
     done
 done
 

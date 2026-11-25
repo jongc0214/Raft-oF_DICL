@@ -214,6 +214,10 @@ void Server::become_leader() {
     if (quorum == 0) {
         raft.state = ServerState::Leader;
         raft.leader_id = raft.id;
+        /* normal 모드 명령 보존 셈을 새로 시작한다 (raft_server.h apply_retain_lo). 이전 리더 시절에
+         * 남은 명령은 셈에서 빠지고, 엔트리가 잘릴 때 함께 사라진다. */
+        apply_retain_lo = raft.last_applied;
+        apply_retain_bytes = 0;
         {
             int votes = 0;
             for (const auto &m : raft.cluster) {

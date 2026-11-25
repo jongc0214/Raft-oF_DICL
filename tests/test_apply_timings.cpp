@@ -181,3 +181,68 @@ TEST_CASE("샘플도 폴백도 없으면 전송 구간이 전부 0이 된다") {
     CHECK(t.quorum_wait_ns == w.replicate_ns);
     CHECK(identity_rhs(t) == w.pre_repl_ns + w.replicate_ns);
 }
+
+/* 송신 전 구간 (2026-11-20): t_repl -> 쿼럼 팔로워 AE 송신 사이(워커 깨어남, Lock B, AE 조립)는
+ * QuorumWait 이 아니라 LHandler 로 간다. 합은 그대로 pre_repl + replicate + sync_tail. */
+TEST_CASE("destination: 송신 전 구간이 QuorumWait 에서 LHandler 로 옮겨진다") {
+    ApplyWalls w = ordered_walls();
+    w.t_repl_ns = 10'000'000;
+    ReplSample smp = ordered_sample();
+    smp.send_ns = w.t_repl_ns + 7'000;   /* 트리거 7us 뒤 송신 */
+    ReplSink sink;
+    sink.push(smp);
+    ProfilingSink prof;
+    ApplyTimings t;
+
+    derive_apply_timings(w, &sink, prof, t);
+
+    CHECK(t.l_handler_ns == w.pre_repl_ns - w.nvme_ns + 7'000);
+    CHECK(t.quorum_wait_ns == w.replicate_ns - 7'000 - smp.ae_rt_ns);
+    CHECK(identity_rhs(t) == w.pre_repl_ns + w.replicate_ns);
+}
+
+TEST_CASE("push: push 대기를 뺀 나머지(push 끝 -> 송신)만 LHandler 로 간다") {
+    ApplyWalls w = ordered_walls();
+    w.t_repl_ns = 10'000'000;
+    w.sync_tail_ns = 3'000;
+    ReplSample smp;
+    smp.pushed = true;
+    smp.write_pba_rt_ns = 40'000;        /* push 대기 */
+    smp.storage_copy_ns = 40'000;
+    smp.storage_sync_ns = 20'000;        /* 팔로워 flush */
+    smp.r2_ns = 22'000;
+    smp.ae_rt_ns = 35'000;
+    smp.send_ns = w.t_repl_ns + 46'000;  /* push 끝 6us 뒤 송신 */
+    ReplSink sink;
+    sink.push(smp);
+    ProfilingSink prof;
+    ApplyTimings t;
+
+    derive_apply_timings(w, &sink, prof, t);
+
+    CHECK(t.l_handler_ns == w.pre_repl_ns - w.nvme_ns + 6'000);
+    CHECK(t.l_persist_ns == w.nvme_ns + 40'000 + 3'000);
+    CHECK(t.quorum_wait_ns == w.replicate_ns - 40'000 - 6'000 - smp.ae_rt_ns);
+    CHECK(identity_rhs(t) == w.pre_repl_ns + w.replicate_ns + w.sync_tail_ns);
+}
+
+TEST_CASE("송신이 push 끝보다 이르면(트리거 전 송신 등) 옮길 것이 없다") {
+    ApplyWalls w = ordered_walls();
+    w.t_repl_ns = 10'000'000;
+    ReplSample smp;
+    smp.pushed = true;
+    smp.write_pba_rt_ns = 40'000;
+    smp.storage_copy_ns = 40'000;
+    smp.r2_ns = 22'000;
+    smp.ae_rt_ns = 35'000;
+    smp.send_ns = w.t_repl_ns - 1'000;   /* t_repl 전에 이미 나갔다 */
+    ReplSink sink;
+    sink.push(smp);
+    ProfilingSink prof;
+    ApplyTimings t;
+
+    derive_apply_timings(w, &sink, prof, t);
+
+    CHECK(t.l_handler_ns == w.pre_repl_ns - w.nvme_ns);
+    CHECK(t.quorum_wait_ns == w.replicate_ns - 40'000 - smp.ae_rt_ns);
+}

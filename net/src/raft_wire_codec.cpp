@@ -1,6 +1,7 @@
 #include "raft_wire_codec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -32,9 +33,18 @@ namespace {
  *   클라이언트(rpc_invoke): 2000µs 스핀 후 블로킹 recv. 블로킹 쪽은 tcp_connect 가
  *     건 SO_RCVTIMEO(2s)를 그대로 따르므로 죽은 피어에서 영원히 돌지 않는다. */
 constexpr int kTcpSpinServeUs  = -1;     /* 무한 */
-constexpr int kTcpSpinClientUs = 2000;   /* 유계 */
+constexpr int kTcpSpinClientUs = 2000;   /* 유계 (raft_node 의 AE / blockcopy 호출) */
+
+/* rpc_invoke 의 스핀 예산, 프로세스 단위 (RDMA 의 g_spin_client_us 와 같은 방식). 기본은
+ * kTcpSpinClientUs 이고 raft_client 만 tcp_set_client_spin_us(0) 으로 끈다 -- 0 이면 스핀 없이
+ * 바로 블로킹 recv (SO_RCVTIMEO 를 따른다). 코덱을 만들 때 읽으므로 연결 전에 바꿀 것. */
+std::atomic<int> g_tcp_spin_client_us{kTcpSpinClientUs};
 
 }  /* anonymous namespace */
+
+void tcp_set_client_spin_us(int us) {
+    g_tcp_spin_client_us.store(us < 0 ? 0 : us, std::memory_order_relaxed);   /* 무한은 막는다 */
+}
 
 void wire_write_all(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
@@ -76,6 +86,17 @@ void wire_writev_all(int fd, struct iovec *iov, int iovcnt) {
 
 WireReader::WireReader(int fd, int spin_us)
     : fd_(fd), spin_us_(spin_us), buf_(kWireReaderBufBytes) {}
+
+void WireReader::prefill(const uint8_t *p, size_t n) {
+    if (n > buf_.size()) {
+        buf_.resize(n);
+    }
+    if (n > 0) {
+        std::memcpy(buf_.data(), p, n);
+    }
+    head_ = 0;
+    tail_ = n;
+}
 
 size_t WireReader::recv_some(uint8_t *dst, size_t len) {
     /* ---- 1) 스핀 ----
@@ -167,7 +188,8 @@ void put_bytes(std::vector<uint8_t> &b, const void *p, size_t n) {
  * ClientCodec
  * ============================================================ */
 
-WireClientCodec::WireClientCodec(int fd) : fd_(fd), rd_(fd, kTcpSpinClientUs) {}
+WireClientCodec::WireClientCodec(int fd)
+    : fd_(fd), rd_(fd, g_tcp_spin_client_us.load(std::memory_order_relaxed)) {}
 
 void WireClientCodec::write_request(const std::string &service_method, uint64_t seq,
                                     const std::vector<uint8_t> &body) {
@@ -247,6 +269,11 @@ std::vector<uint8_t> WireClientCodec::read_response_body() {
 
 WireServerCodec::WireServerCodec(int fd) : fd_(fd), rd_(fd, kTcpSpinServeUs) {}
 
+WireServerCodec::WireServerCodec(int fd, const std::vector<uint8_t> &leftover)
+    : fd_(fd), rd_(fd, kTcpSpinServeUs) {
+    rd_.prefill(leftover.data(), leftover.size());
+}
+
 WireServerCodec::RequestHeader WireServerCodec::read_request_header() {
     uint16_t mlen = read_be16(rd_);
     if (mlen == 0) {
@@ -305,6 +332,61 @@ void WireServerCodec::write_response(uint64_t seq, const std::string &error,
     iov[1].iov_base = const_cast<uint8_t *>(body.data());
     iov[1].iov_len = body.size();
     wire_writev_all(fd_, iov, 2);
+}
+
+/* ============================================================
+ * TCP 폴러용 프레임 꺼내기 / 응답 쓰기 (헤더 주석)
+ * ============================================================ */
+
+size_t wire_parse_request(const uint8_t *p, size_t n, WireRequestFrame &out) {
+    if (n < 2) {
+        return 0;
+    }
+    uint16_t mlen_be;
+    std::memcpy(&mlen_be, p, 2);
+    const size_t mlen = ntohs(mlen_be);
+    if (mlen == 0) {
+        throw std::runtime_error("wire: empty method name");
+    }
+    const size_t hdr = 2 + mlen + 8 + 4;
+    if (n < hdr) {
+        return 0;
+    }
+    uint64_t seq_be;
+    std::memcpy(&seq_be, p + 2 + mlen, 8);
+    uint32_t blen_be;
+    std::memcpy(&blen_be, p + 2 + mlen + 8, 4);
+    const size_t blen = ntohl(blen_be);
+    if (n < hdr + blen) {
+        return 0;
+    }
+    out.method.assign(reinterpret_cast<const char *>(p + 2), mlen);
+    out.seq = wire_be64toh(seq_be);
+    out.body.assign(p + hdr, p + hdr + blen);
+    return hdr + blen;
+}
+
+void wire_write_response(int fd, uint64_t seq, const std::string &error,
+                         const std::vector<uint8_t> &body) {
+    if (error.size() > 0xFFFF) {
+        throw std::runtime_error("wire: error string too long");
+    }
+    std::vector<uint8_t> pre;
+    pre.reserve(14 + error.size());
+    uint64_t seq_be = wire_htobe64(seq);
+    put_bytes(pre, &seq_be, 8);
+    uint16_t err_len_be = htons(static_cast<uint16_t>(error.size()));
+    put_bytes(pre, &err_len_be, 2);
+    put_bytes(pre, error.data(), error.size());
+    uint32_t body_len_be = htonl(static_cast<uint32_t>(body.size()));
+    put_bytes(pre, &body_len_be, 4);
+
+    struct iovec iov[2];
+    iov[0].iov_base = pre.data();
+    iov[0].iov_len = pre.size();
+    iov[1].iov_base = const_cast<uint8_t *>(body.data());
+    iov[1].iov_len = body.size();
+    wire_writev_all(fd, iov, 2);
 }
 
 } /* namespace nvmeof_raft */

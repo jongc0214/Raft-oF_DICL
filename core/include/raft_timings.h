@@ -39,6 +39,11 @@ struct ProfilingSink {
     std::atomic<int64_t> sample_storage_sync_ns{0};
 
     std::atomic<bool> sample_leader_side{false};
+
+    /* 마지막으로 commit_index 가 오른 시각 (steady_clock, epoch 기준 ns). apply_timed 의
+     * QuorumWait 끝점 (raft_apply.cpp). 서버 전체에 하나뿐이다 -- **c=1 측정 전제**: 진행 중인
+     * 요청이 하나라 이 값이 곧 그 요청의 커밋 시각이다. c>1 에서는 다른 묶음의 커밋이 섞인다. */
+    std::atomic<int64_t> last_commit_ns{0};
 };
 
 /* ============================================================
@@ -62,8 +67,11 @@ struct ApplyTimings {
 
     /* Leader-local handler vs persist split. */
     int64_t l_handler_ns = 0;   /* apply 진입 -> AE 발사 중 persist 를 뺀 전부:
-                                 * 그룹 커밋 큐 대기 + mu 대기 + 인메모리 부기(인코딩 포함) */
-    int64_t l_persist_ns = 0;   /* leader O_DIRECT WriteAtFile + Fdatasync */
+                                 * 그룹 커밋 큐 대기 + mu 대기 + 인메모리 부기(인코딩 포함)
+                                 * + AE 트리거(t_repl) -> 쿼럼 팔로워에게 AE 송신 사이의
+                                 *   워커 깨어남·Lock B·AE 조립 (AE 전 복사/push 대기는 뺀다) */
+    int64_t l_persist_ns = 0;   /* leader O_DIRECT WriteAtFile + 커밋 뒤로 삐져나온 late Fdatasync
+                                 * (+ push 모드는 push 대기) */
 
     /* AENet = AE_RT - R2, clamp >= 0. Strict L<->F encode+transit+decode. */
     int64_t ae_net_ns = 0;
@@ -92,8 +100,9 @@ struct ApplyTimings {
     int64_t storage_write_ns = 0;
     int64_t storage_sync_ns = 0;   /* StorageIO 중 fdatasync. push 된 배치는 팔로워의 장치 flush (= StorageIO) */
 
-    /* QuorumWait = replicate - AE_RT (pre-AE 복사가 있으면 그 왕복도 뺀다),
-     * clamp >= 0. 리더의 AE 후 부기 + 리더 fdatasync + 커밋 전진 + 결과 대기. */
+    /* QuorumWait = replicate - max(AE 송신까지, AE 전 복사/push 대기) - AE_RT, clamp >= 0.
+     * 쿼럼 팔로워의 응답을 받은 뒤 Lock C -> matchIndex 갱신 -> commitIndex 전진 (커밋 부기).
+     * 송신 전 구간은 LHandler 로 간다 (2026-11-20). */
     int64_t quorum_wait_ns = 0;
 };
 
@@ -114,6 +123,7 @@ struct ReplSample {
     int64_t storage_read_ns = 0;  /* storage_copy_ns 중 pread 합 (destination 만) */
     int64_t storage_write_ns = 0; /* storage_copy_ns 중 pwrite 합 (destination 만) */
     int64_t storage_sync_ns = 0;  /* storage_copy_ns 중 fdatasync */
+    int64_t send_ns = 0;          /* 이 AE 의 송신 시각 (AE_RT 시작, steady_clock epoch ns). 0 = 모름 */
     bool leader_side = false;
     /* push 모드에서 팔로워가 pull을 건너뛴 배치 (DECISIONS.md D20). 이때
      * write_pba_rt_ns / storage_copy_ns는 push 대기(Lock A 종료 -> 그 팔로워의
@@ -168,6 +178,8 @@ struct ApplyWalls {
     int64_t nvme_ns = 0;         /* persist_circular가 O_DIRECT write+fdatasync에 쓴 시간 */
     int64_t pre_repl_ns = 0;     /* apply 진입 -> AE 발사 직전. 큐/mu 대기 + 부기 + persist */
     int64_t replicate_ns = 0;    /* 리더 -> 쿼럼 전체 wall */
+    int64_t sync_tail_ns = 0;    /* late sync: 리더 로그 fdatasync 가 커밋 뒤로 삐져나온 시간 (0 이상) */
+    int64_t t_repl_ns = 0;       /* AE 트리거 시각 (steady_clock epoch ns). 송신 전 구간의 기준점 */
 };
 
 /* ============================================================
