@@ -203,6 +203,7 @@ inline void append_entries_response_to_proto(const AppendEntriesResponse &g,
     p->set_conflict_term(g.conflict_term);
     p->set_conflict_index(g.conflict_index);
     p->set_handler_duration_nanos(g.handler_duration_ns);
+    p->set_f_rx_nanos(g.ae_split.f_rx_ns);
     p->set_write_pba_rt_nanos(g.write_pba_rt_ns);
     p->set_storage_copy_nanos(g.storage_copy_ns);
     p->set_push_map_hash(g.push_map_hash);
@@ -223,6 +224,7 @@ inline void append_entries_response_from_proto(const rpcproto::AppendEntriesResp
     g.conflict_term = p.conflict_term();
     g.conflict_index = p.conflict_index();
     g.handler_duration_ns = p.handler_duration_nanos();
+    g.ae_split.f_rx_ns = p.f_rx_nanos();
     g.write_pba_rt_ns = p.write_pba_rt_nanos();
     g.storage_copy_ns = p.storage_copy_nanos();
     g.storage_read_ns = p.storage_read_nanos();
@@ -294,6 +296,13 @@ inline void client_apply_timed_response_to_proto(const ClientApplyTimedResponse 
     p->set_storage_read_nanos(g.storage_read_ns);
     p->set_storage_write_nanos(g.storage_write_ns);
     p->set_storage_sync_nanos(g.storage_sync_ns);
+    p->set_ae_l_ser_nanos(g.ae_l_ser_ns);
+    p->set_ae_l_lock_nanos(g.ae_l_lock_ns);
+    p->set_ae_l_enc_nanos(g.ae_l_enc_ns);
+    p->set_ae_wire_nanos(g.ae_wire_ns);
+    p->set_ae_f_rx_nanos(g.ae_f_rx_ns);
+    p->set_ae_f_tx_nanos(g.ae_f_tx_ns);
+    p->set_ae_l_rx_nanos(g.ae_l_rx_ns);
 }
 
 inline void client_apply_timed_response_from_proto(const rpcproto::ClientApplyTimedResponse &p,
@@ -312,6 +321,13 @@ inline void client_apply_timed_response_from_proto(const rpcproto::ClientApplyTi
     g.storage_read_ns = p.storage_read_nanos();
     g.storage_write_ns = p.storage_write_nanos();
     g.storage_sync_ns = p.storage_sync_nanos();
+    g.ae_l_ser_ns = p.ae_l_ser_nanos();
+    g.ae_l_lock_ns = p.ae_l_lock_nanos();
+    g.ae_l_enc_ns = p.ae_l_enc_nanos();
+    g.ae_wire_ns = p.ae_wire_nanos();
+    g.ae_f_rx_ns = p.ae_f_rx_nanos();
+    g.ae_f_tx_ns = p.ae_f_tx_nanos();
+    g.ae_l_rx_ns = p.ae_l_rx_nanos();
 }
 
 inline void client_echo_request_to_proto(const ClientEchoRequest &g,

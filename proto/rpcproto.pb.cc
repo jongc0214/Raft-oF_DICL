@@ -122,6 +122,7 @@ PROTOBUF_CONSTEXPR AppendEntriesResponse::AppendEntriesResponse(
   , /*decltype(_impl_.storage_read_nanos_)*/int64_t{0}
   , /*decltype(_impl_.storage_write_nanos_)*/int64_t{0}
   , /*decltype(_impl_.storage_sync_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.f_rx_nanos_)*/int64_t{0}
   , /*decltype(_impl_.success_)*/false
   , /*decltype(_impl_._cached_size_)*/{}} {}
 struct AppendEntriesResponseDefaultTypeInternal {
@@ -229,6 +230,13 @@ PROTOBUF_CONSTEXPR ClientApplyTimedResponse::ClientApplyTimedResponse(
   , /*decltype(_impl_.storage_read_nanos_)*/int64_t{0}
   , /*decltype(_impl_.storage_write_nanos_)*/int64_t{0}
   , /*decltype(_impl_.storage_sync_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_l_ser_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_l_lock_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_l_enc_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_wire_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_f_rx_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_f_tx_nanos_)*/int64_t{0}
+  , /*decltype(_impl_.ae_l_rx_nanos_)*/int64_t{0}
   , /*decltype(_impl_._cached_size_)*/{}} {}
 struct ClientApplyTimedResponseDefaultTypeInternal {
   PROTOBUF_CONSTEXPR ClientApplyTimedResponseDefaultTypeInternal()
@@ -426,6 +434,7 @@ const uint32_t TableStruct_rpcproto_2eproto::offsets[] PROTOBUF_SECTION_VARIABLE
   PROTOBUF_FIELD_OFFSET(::rpcproto::AppendEntriesResponse, _impl_.storage_read_nanos_),
   PROTOBUF_FIELD_OFFSET(::rpcproto::AppendEntriesResponse, _impl_.storage_write_nanos_),
   PROTOBUF_FIELD_OFFSET(::rpcproto::AppendEntriesResponse, _impl_.storage_sync_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::AppendEntriesResponse, _impl_.f_rx_nanos_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::rpcproto::WritePBABatchRequest, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -493,6 +502,13 @@ const uint32_t TableStruct_rpcproto_2eproto::offsets[] PROTOBUF_SECTION_VARIABLE
   PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.storage_read_nanos_),
   PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.storage_write_nanos_),
   PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.storage_sync_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_l_ser_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_l_lock_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_l_enc_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_wire_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_f_rx_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_f_tx_nanos_),
+  PROTOBUF_FIELD_OFFSET(::rpcproto::ClientApplyTimedResponse, _impl_.ae_l_rx_nanos_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::rpcproto::ClientEchoRequest, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -560,20 +576,20 @@ static const ::_pbi::MigrationSchema schemas[] PROTOBUF_SECTION_VARIABLE(protode
   { 28, -1, -1, sizeof(::rpcproto::RequestVoteResponse)},
   { 36, -1, -1, sizeof(::rpcproto::AppendEntriesRequest)},
   { 57, -1, -1, sizeof(::rpcproto::AppendEntriesResponse)},
-  { 76, -1, -1, sizeof(::rpcproto::WritePBABatchRequest)},
-  { 88, -1, -1, sizeof(::rpcproto::WritePBABatchResponse)},
-  { 99, -1, -1, sizeof(::rpcproto::ClientApplyRequest)},
-  { 106, -1, -1, sizeof(::rpcproto::ClientApplyResponse)},
-  { 116, -1, -1, sizeof(::rpcproto::ClientApplyTimedRequest)},
-  { 123, -1, -1, sizeof(::rpcproto::ClientApplyTimedResponse)},
-  { 143, -1, -1, sizeof(::rpcproto::ClientEchoRequest)},
-  { 150, -1, -1, sizeof(::rpcproto::ClientEchoResponse)},
-  { 157, -1, -1, sizeof(::rpcproto::ClientGetCommitIndexRequest)},
-  { 163, -1, -1, sizeof(::rpcproto::ClientGetCommitIndexResponse)},
-  { 171, -1, -1, sizeof(::rpcproto::ClientGetHashRequest)},
-  { 178, -1, -1, sizeof(::rpcproto::ClientGetHashResponse)},
-  { 187, -1, -1, sizeof(::rpcproto::ClientGetAEBatchStatsRequest)},
-  { 193, -1, -1, sizeof(::rpcproto::ClientGetAEBatchStatsResponse)},
+  { 77, -1, -1, sizeof(::rpcproto::WritePBABatchRequest)},
+  { 89, -1, -1, sizeof(::rpcproto::WritePBABatchResponse)},
+  { 100, -1, -1, sizeof(::rpcproto::ClientApplyRequest)},
+  { 107, -1, -1, sizeof(::rpcproto::ClientApplyResponse)},
+  { 117, -1, -1, sizeof(::rpcproto::ClientApplyTimedRequest)},
+  { 124, -1, -1, sizeof(::rpcproto::ClientApplyTimedResponse)},
+  { 151, -1, -1, sizeof(::rpcproto::ClientEchoRequest)},
+  { 158, -1, -1, sizeof(::rpcproto::ClientEchoResponse)},
+  { 165, -1, -1, sizeof(::rpcproto::ClientGetCommitIndexRequest)},
+  { 171, -1, -1, sizeof(::rpcproto::ClientGetCommitIndexResponse)},
+  { 179, -1, -1, sizeof(::rpcproto::ClientGetHashRequest)},
+  { 186, -1, -1, sizeof(::rpcproto::ClientGetHashResponse)},
+  { 195, -1, -1, sizeof(::rpcproto::ClientGetAEBatchStatsRequest)},
+  { 201, -1, -1, sizeof(::rpcproto::ClientGetAEBatchStatsResponse)},
 };
 
 static const ::_pb::Message* const file_default_instances[] = {
@@ -617,7 +633,7 @@ const char descriptor_table_protodef_rpcproto_2eproto[] PROTOBUF_SECTION_VARIABL
   "\022\030\n\020leader_dev_index\030\013 \001(\005\022\033\n\023data_alrea"
   "dy_copied\030\r \001(\010\022\027\n\017need_extent_map\030\016 \001(\010"
   "\022\026\n\016inline_entries\030\017 \001(\010\022(\n\013entry_metas\030"
-  "\014 \003(\0132\023.rpcproto.EntryMeta\"\351\003\n\025AppendEnt"
+  "\014 \003(\0132\023.rpcproto.EntryMeta\"\375\003\n\025AppendEnt"
   "riesResponse\022\014\n\004term\030\001 \001(\004\022\017\n\007success\030\002 "
   "\001(\010\022\025\n\rconflict_term\030\003 \001(\004\022\026\n\016conflict_i"
   "ndex\030\004 \001(\004\022\036\n\026handler_duration_nanos\030\005 \001"
@@ -626,48 +642,53 @@ const char descriptor_table_protodef_rpcproto_2eproto[] PROTOBUF_SECTION_VARIABL
   "\004\022(\n\nextent_map\030\016 \003(\0132\024.rpcproto.RingExt"
   "ent\022\023\n\013volume_wwid\030\017 \001(\t\022\032\n\022storage_read"
   "_nanos\030\020 \001(\003\022\033\n\023storage_write_nanos\030\021 \001("
-  "\003\022\032\n\022storage_sync_nanos\030\022 \001(\003J\004\010\010\020\rR\031han"
-  "dle_ae_lock_wait_nanosR\023handle_ae_pre_na"
-  "nosR\032handle_ae_lock_wait2_nanosR\024handle_"
-  "ae_post_nanosR\027handle_ae_persist_nanos\"\200"
-  "\001\n\024WritePBABatchRequest\022\020\n\010pba_srcs\030\001 \003("
-  "\004\022\020\n\010pba_dsts\030\002 \003(\004\022\016\n\006nbytes\030\003 \003(\004\022\022\n\nb"
-  "lock_size\030\004 \001(\004\022\017\n\007src_dev\030\005 \001(\005\022\017\n\007dst_"
-  "dev\030\006 \001(\005\"u\n\025WritePBABatchResponse\022\013\n\003er"
-  "r\030\001 \001(\t\022\022\n\ncopy_nanos\030\002 \001(\003\022\022\n\nread_nano"
-  "s\030\003 \001(\003\022\023\n\013write_nanos\030\004 \001(\003\022\022\n\nsync_nan"
-  "os\030\005 \001(\003\"&\n\022ClientApplyRequest\022\020\n\010comman"
-  "ds\030\001 \003(\014\"_\n\023ClientApplyResponse\022\013\n\003err\030\001"
-  " \001(\t\022\014\n\004busy\030\002 \001(\010\022\026\n\016retry_after_ms\030\003 \001"
-  "(\005\022\025\n\rlatency_nanos\030\004 \001(\003\"+\n\027ClientApply"
-  "TimedRequest\022\020\n\010commands\030\001 \003(\014\"\344\003\n\030Clien"
-  "tApplyTimedResponse\022\013\n\003err\030\001 \001(\t\022\027\n\017l_ha"
-  "ndler_nanos\030\002 \001(\003\022\027\n\017l_persist_nanos\030\003 \001"
-  "(\003\022\024\n\014ae_net_nanos\030\004 \001(\003\022\027\n\017f_handler_na"
-  "nos\030\005 \001(\003\022\026\n\016repl_net_nanos\030\006 \001(\003\022\031\n\021rep"
-  "lication_nanos\030\007 \001(\003\022\031\n\021quorum_wait_nano"
-  "s\030\010 \001(\003\022\023\n\013total_nanos\030\n \001(\003\022\014\n\004busy\030\013 \001"
-  "(\010\022\026\n\016retry_after_ms\030\014 \001(\005\022\032\n\022storage_re"
-  "ad_nanos\030\023 \001(\003\022\033\n\023storage_write_nanos\030\024 "
-  "\001(\003\022\032\n\022storage_sync_nanos\030\025 \001(\003J\004\010\t\020\nJ\004\010"
-  "\r\020\023R\013mutex_nanosR\016post_rpc_nanosR\021commit"
-  "_wait_nanosR\023wg_scheduling_nanosR\rmutex_"
-  "a_nanosR\rmutex_b_nanosR\rmutex_c_nanos\"%\n"
-  "\021ClientEchoRequest\022\020\n\010commands\030\001 \003(\014\"\037\n\022"
-  "ClientEchoResponse\022\t\n\001n\030\001 \001(\003\"\035\n\033ClientG"
-  "etCommitIndexRequest\"A\n\034ClientGetCommitI"
-  "ndexResponse\022\024\n\014commit_index\030\001 \001(\004\022\013\n\003er"
-  "r\030\002 \001(\t\"(\n\024ClientGetHashRequest\022\020\n\010at_co"
-  "unt\030\001 \001(\004\"A\n\025ClientGetHashResponse\022\014\n\004ha"
-  "sh\030\001 \001(\t\022\r\n\005count\030\002 \001(\004\022\013\n\003err\030\003 \001(\t\"\036\n\034"
-  "ClientGetAEBatchStatsRequest\"R\n\035ClientGe"
-  "tAEBatchStatsResponse\022\020\n\010ae_count\030\001 \001(\004\022"
-  "\022\n\nae_entries\030\002 \001(\004\022\013\n\003err\030\003 \001(\tB\026Z\024nvme"
-  "of_raft/rpcprotob\006proto3"
+  "\003\022\032\n\022storage_sync_nanos\030\022 \001(\003\022\022\n\nf_rx_na"
+  "nos\030\023 \001(\003J\004\010\010\020\rR\031handle_ae_lock_wait_nan"
+  "osR\023handle_ae_pre_nanosR\032handle_ae_lock_"
+  "wait2_nanosR\024handle_ae_post_nanosR\027handl"
+  "e_ae_persist_nanos\"\200\001\n\024WritePBABatchRequ"
+  "est\022\020\n\010pba_srcs\030\001 \003(\004\022\020\n\010pba_dsts\030\002 \003(\004\022"
+  "\016\n\006nbytes\030\003 \003(\004\022\022\n\nblock_size\030\004 \001(\004\022\017\n\007s"
+  "rc_dev\030\005 \001(\005\022\017\n\007dst_dev\030\006 \001(\005\"u\n\025WritePB"
+  "ABatchResponse\022\013\n\003err\030\001 \001(\t\022\022\n\ncopy_nano"
+  "s\030\002 \001(\003\022\022\n\nread_nanos\030\003 \001(\003\022\023\n\013write_nan"
+  "os\030\004 \001(\003\022\022\n\nsync_nanos\030\005 \001(\003\"&\n\022ClientAp"
+  "plyRequest\022\020\n\010commands\030\001 \003(\014\"_\n\023ClientAp"
+  "plyResponse\022\013\n\003err\030\001 \001(\t\022\014\n\004busy\030\002 \001(\010\022\026"
+  "\n\016retry_after_ms\030\003 \001(\005\022\025\n\rlatency_nanos\030"
+  "\004 \001(\003\"+\n\027ClientApplyTimedRequest\022\020\n\010comm"
+  "ands\030\001 \003(\014\"\211\005\n\030ClientApplyTimedResponse\022"
+  "\013\n\003err\030\001 \001(\t\022\027\n\017l_handler_nanos\030\002 \001(\003\022\027\n"
+  "\017l_persist_nanos\030\003 \001(\003\022\024\n\014ae_net_nanos\030\004"
+  " \001(\003\022\027\n\017f_handler_nanos\030\005 \001(\003\022\026\n\016repl_ne"
+  "t_nanos\030\006 \001(\003\022\031\n\021replication_nanos\030\007 \001(\003"
+  "\022\031\n\021quorum_wait_nanos\030\010 \001(\003\022\023\n\013total_nan"
+  "os\030\n \001(\003\022\014\n\004busy\030\013 \001(\010\022\026\n\016retry_after_ms"
+  "\030\014 \001(\005\022\032\n\022storage_read_nanos\030\023 \001(\003\022\033\n\023st"
+  "orage_write_nanos\030\024 \001(\003\022\032\n\022storage_sync_"
+  "nanos\030\025 \001(\003\022\026\n\016ae_l_ser_nanos\030\026 \001(\003\022\027\n\017a"
+  "e_l_lock_nanos\030\027 \001(\003\022\026\n\016ae_l_enc_nanos\030\030"
+  " \001(\003\022\025\n\rae_wire_nanos\030\031 \001(\003\022\025\n\rae_f_rx_n"
+  "anos\030\032 \001(\003\022\025\n\rae_f_tx_nanos\030\033 \001(\003\022\025\n\rae_"
+  "l_rx_nanos\030\034 \001(\003J\004\010\t\020\nJ\004\010\r\020\023R\013mutex_nano"
+  "sR\016post_rpc_nanosR\021commit_wait_nanosR\023wg"
+  "_scheduling_nanosR\rmutex_a_nanosR\rmutex_"
+  "b_nanosR\rmutex_c_nanos\"%\n\021ClientEchoRequ"
+  "est\022\020\n\010commands\030\001 \003(\014\"\037\n\022ClientEchoRespo"
+  "nse\022\t\n\001n\030\001 \001(\003\"\035\n\033ClientGetCommitIndexRe"
+  "quest\"A\n\034ClientGetCommitIndexResponse\022\024\n"
+  "\014commit_index\030\001 \001(\004\022\013\n\003err\030\002 \001(\t\"(\n\024Clie"
+  "ntGetHashRequest\022\020\n\010at_count\030\001 \001(\004\"A\n\025Cl"
+  "ientGetHashResponse\022\014\n\004hash\030\001 \001(\t\022\r\n\005cou"
+  "nt\030\002 \001(\004\022\013\n\003err\030\003 \001(\t\"\036\n\034ClientGetAEBatc"
+  "hStatsRequest\"R\n\035ClientGetAEBatchStatsRe"
+  "sponse\022\020\n\010ae_count\030\001 \001(\004\022\022\n\nae_entries\030\002"
+  " \001(\004\022\013\n\003err\030\003 \001(\tB\026Z\024nvmeof_raft/rpcprot"
+  "ob\006proto3"
   ;
 static ::_pbi::once_flag descriptor_table_rpcproto_2eproto_once;
 const ::_pbi::DescriptorTable descriptor_table_rpcproto_2eproto = {
-    false, false, 2544, descriptor_table_protodef_rpcproto_2eproto,
+    false, false, 2729, descriptor_table_protodef_rpcproto_2eproto,
     "rpcproto.proto",
     &descriptor_table_rpcproto_2eproto_once, nullptr, 0, 20,
     schemas, file_default_instances, TableStruct_rpcproto_2eproto::offsets,
@@ -2206,6 +2227,7 @@ AppendEntriesResponse::AppendEntriesResponse(const AppendEntriesResponse& from)
     , decltype(_impl_.storage_read_nanos_){}
     , decltype(_impl_.storage_write_nanos_){}
     , decltype(_impl_.storage_sync_nanos_){}
+    , decltype(_impl_.f_rx_nanos_){}
     , decltype(_impl_.success_){}
     , /*decltype(_impl_._cached_size_)*/{}};
 
@@ -2241,6 +2263,7 @@ inline void AppendEntriesResponse::SharedCtor(
     , decltype(_impl_.storage_read_nanos_){int64_t{0}}
     , decltype(_impl_.storage_write_nanos_){int64_t{0}}
     , decltype(_impl_.storage_sync_nanos_){int64_t{0}}
+    , decltype(_impl_.f_rx_nanos_){int64_t{0}}
     , decltype(_impl_.success_){false}
     , /*decltype(_impl_._cached_size_)*/{}
   };
@@ -2400,6 +2423,14 @@ const char* AppendEntriesResponse::_InternalParse(const char* ptr, ::_pbi::Parse
         } else
           goto handle_unusual;
         continue;
+      // int64 f_rx_nanos = 19;
+      case 19:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 152)) {
+          _impl_.f_rx_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
       default:
         goto handle_unusual;
     }  // switch
@@ -2513,6 +2544,12 @@ uint8_t* AppendEntriesResponse::_InternalSerialize(
     target = ::_pbi::WireFormatLite::WriteInt64ToArray(18, this->_internal_storage_sync_nanos(), target);
   }
 
+  // int64 f_rx_nanos = 19;
+  if (this->_internal_f_rx_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(19, this->_internal_f_rx_nanos(), target);
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::_pbi::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -2599,6 +2636,13 @@ size_t AppendEntriesResponse::ByteSizeLong() const {
         this->_internal_storage_sync_nanos());
   }
 
+  // int64 f_rx_nanos = 19;
+  if (this->_internal_f_rx_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_f_rx_nanos());
+  }
+
   // bool success = 2;
   if (this->_internal_success() != 0) {
     total_size += 1 + 1;
@@ -2655,6 +2699,9 @@ void AppendEntriesResponse::MergeImpl(::PROTOBUF_NAMESPACE_ID::Message& to_msg, 
   }
   if (from._internal_storage_sync_nanos() != 0) {
     _this->_internal_set_storage_sync_nanos(from._internal_storage_sync_nanos());
+  }
+  if (from._internal_f_rx_nanos() != 0) {
+    _this->_internal_set_f_rx_nanos(from._internal_f_rx_nanos());
   }
   if (from._internal_success() != 0) {
     _this->_internal_set_success(from._internal_success());
@@ -4056,6 +4103,13 @@ ClientApplyTimedResponse::ClientApplyTimedResponse(const ClientApplyTimedRespons
     , decltype(_impl_.storage_read_nanos_){}
     , decltype(_impl_.storage_write_nanos_){}
     , decltype(_impl_.storage_sync_nanos_){}
+    , decltype(_impl_.ae_l_ser_nanos_){}
+    , decltype(_impl_.ae_l_lock_nanos_){}
+    , decltype(_impl_.ae_l_enc_nanos_){}
+    , decltype(_impl_.ae_wire_nanos_){}
+    , decltype(_impl_.ae_f_rx_nanos_){}
+    , decltype(_impl_.ae_f_tx_nanos_){}
+    , decltype(_impl_.ae_l_rx_nanos_){}
     , /*decltype(_impl_._cached_size_)*/{}};
 
   _internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
@@ -4068,8 +4122,8 @@ ClientApplyTimedResponse::ClientApplyTimedResponse(const ClientApplyTimedRespons
       _this->GetArenaForAllocation());
   }
   ::memcpy(&_impl_.l_handler_nanos_, &from._impl_.l_handler_nanos_,
-    static_cast<size_t>(reinterpret_cast<char*>(&_impl_.storage_sync_nanos_) -
-    reinterpret_cast<char*>(&_impl_.l_handler_nanos_)) + sizeof(_impl_.storage_sync_nanos_));
+    static_cast<size_t>(reinterpret_cast<char*>(&_impl_.ae_l_rx_nanos_) -
+    reinterpret_cast<char*>(&_impl_.l_handler_nanos_)) + sizeof(_impl_.ae_l_rx_nanos_));
   // @@protoc_insertion_point(copy_constructor:rpcproto.ClientApplyTimedResponse)
 }
 
@@ -4092,6 +4146,13 @@ inline void ClientApplyTimedResponse::SharedCtor(
     , decltype(_impl_.storage_read_nanos_){int64_t{0}}
     , decltype(_impl_.storage_write_nanos_){int64_t{0}}
     , decltype(_impl_.storage_sync_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_l_ser_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_l_lock_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_l_enc_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_wire_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_f_rx_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_f_tx_nanos_){int64_t{0}}
+    , decltype(_impl_.ae_l_rx_nanos_){int64_t{0}}
     , /*decltype(_impl_._cached_size_)*/{}
   };
   _impl_.err_.InitDefault();
@@ -4126,8 +4187,8 @@ void ClientApplyTimedResponse::Clear() {
 
   _impl_.err_.ClearToEmpty();
   ::memset(&_impl_.l_handler_nanos_, 0, static_cast<size_t>(
-      reinterpret_cast<char*>(&_impl_.storage_sync_nanos_) -
-      reinterpret_cast<char*>(&_impl_.l_handler_nanos_)) + sizeof(_impl_.storage_sync_nanos_));
+      reinterpret_cast<char*>(&_impl_.ae_l_rx_nanos_) -
+      reinterpret_cast<char*>(&_impl_.l_handler_nanos_)) + sizeof(_impl_.ae_l_rx_nanos_));
   _internal_metadata_.Clear<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>();
 }
 
@@ -4251,6 +4312,62 @@ const char* ClientApplyTimedResponse::_InternalParse(const char* ptr, ::_pbi::Pa
         } else
           goto handle_unusual;
         continue;
+      // int64 ae_l_ser_nanos = 22;
+      case 22:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 176)) {
+          _impl_.ae_l_ser_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // int64 ae_l_lock_nanos = 23;
+      case 23:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 184)) {
+          _impl_.ae_l_lock_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // int64 ae_l_enc_nanos = 24;
+      case 24:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 192)) {
+          _impl_.ae_l_enc_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // int64 ae_wire_nanos = 25;
+      case 25:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 200)) {
+          _impl_.ae_wire_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // int64 ae_f_rx_nanos = 26;
+      case 26:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 208)) {
+          _impl_.ae_f_rx_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // int64 ae_f_tx_nanos = 27;
+      case 27:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 216)) {
+          _impl_.ae_f_tx_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // int64 ae_l_rx_nanos = 28;
+      case 28:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 224)) {
+          _impl_.ae_l_rx_nanos_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
       default:
         goto handle_unusual;
     }  // switch
@@ -4368,6 +4485,48 @@ uint8_t* ClientApplyTimedResponse::_InternalSerialize(
     target = ::_pbi::WireFormatLite::WriteInt64ToArray(21, this->_internal_storage_sync_nanos(), target);
   }
 
+  // int64 ae_l_ser_nanos = 22;
+  if (this->_internal_ae_l_ser_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(22, this->_internal_ae_l_ser_nanos(), target);
+  }
+
+  // int64 ae_l_lock_nanos = 23;
+  if (this->_internal_ae_l_lock_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(23, this->_internal_ae_l_lock_nanos(), target);
+  }
+
+  // int64 ae_l_enc_nanos = 24;
+  if (this->_internal_ae_l_enc_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(24, this->_internal_ae_l_enc_nanos(), target);
+  }
+
+  // int64 ae_wire_nanos = 25;
+  if (this->_internal_ae_wire_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(25, this->_internal_ae_wire_nanos(), target);
+  }
+
+  // int64 ae_f_rx_nanos = 26;
+  if (this->_internal_ae_f_rx_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(26, this->_internal_ae_f_rx_nanos(), target);
+  }
+
+  // int64 ae_f_tx_nanos = 27;
+  if (this->_internal_ae_f_tx_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(27, this->_internal_ae_f_tx_nanos(), target);
+  }
+
+  // int64 ae_l_rx_nanos = 28;
+  if (this->_internal_ae_l_rx_nanos() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteInt64ToArray(28, this->_internal_ae_l_rx_nanos(), target);
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::_pbi::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -4462,6 +4621,55 @@ size_t ClientApplyTimedResponse::ByteSizeLong() const {
         this->_internal_storage_sync_nanos());
   }
 
+  // int64 ae_l_ser_nanos = 22;
+  if (this->_internal_ae_l_ser_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_l_ser_nanos());
+  }
+
+  // int64 ae_l_lock_nanos = 23;
+  if (this->_internal_ae_l_lock_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_l_lock_nanos());
+  }
+
+  // int64 ae_l_enc_nanos = 24;
+  if (this->_internal_ae_l_enc_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_l_enc_nanos());
+  }
+
+  // int64 ae_wire_nanos = 25;
+  if (this->_internal_ae_wire_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_wire_nanos());
+  }
+
+  // int64 ae_f_rx_nanos = 26;
+  if (this->_internal_ae_f_rx_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_f_rx_nanos());
+  }
+
+  // int64 ae_f_tx_nanos = 27;
+  if (this->_internal_ae_f_tx_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_f_tx_nanos());
+  }
+
+  // int64 ae_l_rx_nanos = 28;
+  if (this->_internal_ae_l_rx_nanos() != 0) {
+    total_size += 2 +
+      ::_pbi::WireFormatLite::Int64Size(
+        this->_internal_ae_l_rx_nanos());
+  }
+
   return MaybeComputeUnknownFieldsSize(total_size, &_impl_._cached_size_);
 }
 
@@ -4522,6 +4730,27 @@ void ClientApplyTimedResponse::MergeImpl(::PROTOBUF_NAMESPACE_ID::Message& to_ms
   if (from._internal_storage_sync_nanos() != 0) {
     _this->_internal_set_storage_sync_nanos(from._internal_storage_sync_nanos());
   }
+  if (from._internal_ae_l_ser_nanos() != 0) {
+    _this->_internal_set_ae_l_ser_nanos(from._internal_ae_l_ser_nanos());
+  }
+  if (from._internal_ae_l_lock_nanos() != 0) {
+    _this->_internal_set_ae_l_lock_nanos(from._internal_ae_l_lock_nanos());
+  }
+  if (from._internal_ae_l_enc_nanos() != 0) {
+    _this->_internal_set_ae_l_enc_nanos(from._internal_ae_l_enc_nanos());
+  }
+  if (from._internal_ae_wire_nanos() != 0) {
+    _this->_internal_set_ae_wire_nanos(from._internal_ae_wire_nanos());
+  }
+  if (from._internal_ae_f_rx_nanos() != 0) {
+    _this->_internal_set_ae_f_rx_nanos(from._internal_ae_f_rx_nanos());
+  }
+  if (from._internal_ae_f_tx_nanos() != 0) {
+    _this->_internal_set_ae_f_tx_nanos(from._internal_ae_f_tx_nanos());
+  }
+  if (from._internal_ae_l_rx_nanos() != 0) {
+    _this->_internal_set_ae_l_rx_nanos(from._internal_ae_l_rx_nanos());
+  }
   _this->_internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
 }
 
@@ -4546,8 +4775,8 @@ void ClientApplyTimedResponse::InternalSwap(ClientApplyTimedResponse* other) {
       &other->_impl_.err_, rhs_arena
   );
   ::PROTOBUF_NAMESPACE_ID::internal::memswap<
-      PROTOBUF_FIELD_OFFSET(ClientApplyTimedResponse, _impl_.storage_sync_nanos_)
-      + sizeof(ClientApplyTimedResponse::_impl_.storage_sync_nanos_)
+      PROTOBUF_FIELD_OFFSET(ClientApplyTimedResponse, _impl_.ae_l_rx_nanos_)
+      + sizeof(ClientApplyTimedResponse::_impl_.ae_l_rx_nanos_)
       - PROTOBUF_FIELD_OFFSET(ClientApplyTimedResponse, _impl_.l_handler_nanos_)>(
           reinterpret_cast<char*>(&_impl_.l_handler_nanos_),
           reinterpret_cast<char*>(&other->_impl_.l_handler_nanos_));

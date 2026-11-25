@@ -1,5 +1,6 @@
 #include "raft_tcp_server.h"
 #include "raft_rdma_transport.h"
+#include "raft_basics.h"   /* RAFT_TIMING 기본값 */
 
 #include "raft_statemachine_hash.h"
 #include "raft_wire_codec.h"
@@ -84,6 +85,13 @@ bool dispatch_client_method(const std::string &method,
         rsp.storage_read_ns = t.storage_read_ns;
         rsp.storage_write_ns = t.storage_write_ns;
         rsp.storage_sync_ns = t.storage_sync_ns;
+        rsp.ae_l_ser_ns = t.ae_l_ser_ns;
+        rsp.ae_l_lock_ns = t.ae_l_lock_ns;
+        rsp.ae_l_enc_ns = t.ae_l_enc_ns;
+        rsp.ae_wire_ns = t.ae_wire_ns;
+        rsp.ae_f_rx_ns = t.ae_f_rx_ns;
+        rsp.ae_f_tx_ns = t.ae_f_tx_ns;
+        rsp.ae_l_rx_ns = t.ae_l_rx_ns;
 
         rpcproto::ClientApplyTimedResponse proto_rsp;
         client_apply_timed_response_to_proto(rsp, &proto_rsp);
@@ -199,6 +207,13 @@ bool dispatch_raft_method(Server *server, const std::string &method,
         append_entries_request_from_proto(proto_req, req);
 
         AppendEntriesResponse rsp;
+        /* AENet 분해의 F_rx: RECV 완료를 꺼낸 순간 -> 핸들러 직전 (RDMA 서버 스레드만, TCP 는 0) */
+#if RAFT_TIMING
+        if (const int64_t recv_ns = rdma_serve_recv_ns(); recv_ns != 0) {
+            rsp.ae_split.f_rx_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count() - recv_ns;
+        }
+#endif
         server->handle_append_entries_request(req, rsp);
 
         rpcproto::AppendEntriesResponse proto_rsp;
@@ -283,6 +298,13 @@ static AsyncDispatchResult dispatch_client_async(Server *server, const std::stri
                 rsp.storage_read_ns = t.storage_read_ns;
                 rsp.storage_write_ns = t.storage_write_ns;
                 rsp.storage_sync_ns = t.storage_sync_ns;
+                rsp.ae_l_ser_ns = t.ae_l_ser_ns;
+                rsp.ae_l_lock_ns = t.ae_l_lock_ns;
+                rsp.ae_l_enc_ns = t.ae_l_enc_ns;
+                rsp.ae_wire_ns = t.ae_wire_ns;
+                rsp.ae_f_rx_ns = t.ae_f_rx_ns;
+                rsp.ae_f_tx_ns = t.ae_f_tx_ns;
+                rsp.ae_l_rx_ns = t.ae_l_rx_ns;
                 rpcproto::ClientApplyTimedResponse proto_rsp;
                 client_apply_timed_response_to_proto(rsp, &proto_rsp);
                 std::vector<uint8_t> out(static_cast<size_t>(proto_rsp.ByteSizeLong()));

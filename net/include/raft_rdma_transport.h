@@ -75,6 +75,29 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
                                   const char *err_prefix = "remote error: ");
 
 /* ============================================================
+ * AENet 분해용 전송 계층 타임스탬프 (2026-11-24, 1단계).
+ * 시각은 전부 steady_clock epoch ns 이고, 이 프로세스 안에서만 뺀다 (호스트 간 시계 동기화 불필요).
+ *
+ * 클라이언트: rdma_invoke 가 끝날 때 호출한 스레드의 thread_local 에 남긴다. 같은 스레드에서
+ *   rdma_invoke 가 돌아온 직후에만 유효하다 -- 호출 전에 찍은 시각보다 locked_ns 가 작으면
+ *   이 호출의 값이 아니다 (TCP 전송이거나 다른 호출의 잔재).
+ * 서버: 응답 프레임 헤더에 체류 시간(요청 RECV 완료를 꺼낸 순간 -> 응답 post_send 직전)을
+ *   post_send 바로 앞에서 덮어쓴다. 응답 직렬화가 끝난 뒤의 시간까지 들어가므로 protobuf
+ *   필드로는 실을 수 없는 값이다.
+ * ============================================================ */
+struct RdmaCallStamps {
+    int64_t locked_ns = 0;          /* call_mu 를 잡은 순간 */
+    int64_t posted_ns = 0;          /* 요청 post_send 가 돌아온 순간 */
+    int64_t recv_ns = 0;            /* 응답 RECV 완료를 꺼낸 순간 */
+    int64_t peer_residence_ns = 0;  /* 응답 헤더의 서버 체류 시간 */
+};
+const RdmaCallStamps &rdma_last_call_stamps();
+
+/* 서버: 이 스레드가 지금 디스패치 중인 요청의 RECV 완료를 꺼낸 시각. RDMA 서버 스레드가
+ * 아니면 0 (TCP 서버 스레드 포함). dispatch 안에서 읽는다. */
+int64_t rdma_serve_recv_ns();
+
+/* ============================================================
  * 서버. TCP 쪽 run_rpc_listener 와 같은 계약이다:
  * 0.0.0.0:port 에 바인드하고, 커넥션마다 스레드를 띄워 dispatch 를 돌린다.
  * stop_flag 가 서면 200ms 안에 루프를 빠져나오고 모든 커넥션 스레드를

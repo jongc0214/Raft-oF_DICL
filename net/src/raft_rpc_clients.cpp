@@ -11,6 +11,10 @@
 
 #include "raft_proto_conv.h"
 #include "raft_rpc_methods.h"
+#include "raft_rdma_transport.h"   /* rdma_last_call_stamps (AENet 분해) */
+#include "raft_basics.h"           /* RAFT_TIMING 기본값 */
+
+#include <chrono>
 
 #include <iostream>
 #include <utility>
@@ -110,14 +114,29 @@ bool RpcRaftTransport::call_peer(int peer_index, const std::string &method,
     }
 }
 
+#if RAFT_TIMING
+namespace {
+int64_t split_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} /* anonymous namespace */
+#endif
+
 bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest &req,
                                        AppendEntriesResponse &rsp) {
+#if RAFT_TIMING
+    const int64_t t_a = split_now_ns();   /* AENet 분해의 A (core 의 t_rep 직후) */
+#endif
     rpcproto::AppendEntriesRequest proto_req;
     append_entries_request_to_proto(req, &proto_req);
     std::vector<uint8_t> req_body(static_cast<size_t>(proto_req.ByteSizeLong()));
     proto_req.SerializeToArray(req_body.data(), static_cast<int>(req_body.size()));
 
     std::vector<uint8_t> rsp_body;
+#if RAFT_TIMING
+    const int64_t t_b = split_now_ns();
+#endif
     if (!call_peer(peer_index, rpc_method::kAppendEntries, req_body, &rsp_body)) {
         return false;
     }
@@ -129,6 +148,22 @@ bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest
         return false;
     }
     append_entries_response_from_proto(proto_rsp, rsp);
+
+    /* AENet 분해 (core/include/raft_timings.h 의 AeNetSplit). rdma_invoke 가 이 스레드에 남긴
+     * 시각이 이번 호출의 것일 때만 (locked >= B) 채운다 -- TCP 전송이면 그대로 0 이다.
+     * f_rx_ns 는 팔로워가 채워 from_proto 로 이미 들어와 있다. RAFT_TIMING=0 이면 전부 0. */
+#if RAFT_TIMING
+    const RdmaCallStamps &st = rdma_last_call_stamps();
+    if (st.locked_ns >= t_b && st.peer_residence_ns != 0) {
+        const int64_t t_f = split_now_ns();
+        rsp.ae_split.l_ser_ns = t_b - t_a;
+        rsp.ae_split.l_lock_ns = st.locked_ns - t_b;
+        rsp.ae_split.l_enc_ns = st.posted_ns - st.locked_ns;
+        rsp.ae_split.wire_ns = (st.recv_ns - st.posted_ns) - st.peer_residence_ns;
+        rsp.ae_split.l_rx_ns = t_f - st.recv_ns;
+        rsp.ae_split.f_res_ns = st.peer_residence_ns;
+    }
+#endif
     return true;
 }
 

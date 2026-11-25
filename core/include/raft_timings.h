@@ -12,6 +12,25 @@ using clock_type = std::chrono::steady_clock;
 
 namespace nvmeof_raft {
 
+/* AeNetSplit: AENet(= AE_RT - R2)을 구간별로 나눈 값. 모두 ns, 각자 자기 호스트 시계로 잰
+ * 구간 길이다. 리더 쪽 시각 A~F, 팔로워 쪽 a~d 는 아래 ApplyTimings 의 ae_* 주석 참고.
+ *   l_ser   A -> B  리더 proto 변환 + SerializeToArray
+ *   l_lock  B -> C  call_peer 진입 -> call_mu 획득 (같은 피어로 가는 다른 RPC 대기)
+ *   l_enc   C -> D  encode_frame memcpy + post_send
+ *   wire    (E - D) - f_res  전송 양방향 + 양쪽 CQE 감지 대기
+ *   l_rx    E -> F  응답 decode_frame + post_recv + ParseFromArray + from_proto
+ *   f_rx    a -> b  팔로워 decode_frame + ParseFromArray + from_proto (와이어로 온다)
+ *   f_res   a -> d  팔로워 체류 (RDMA 응답 헤더로 온다). f_tx = f_res - R2 - f_rx */
+struct AeNetSplit {
+    int64_t l_ser_ns = 0;
+    int64_t l_lock_ns = 0;
+    int64_t l_enc_ns = 0;
+    int64_t wire_ns = 0;
+    int64_t l_rx_ns = 0;
+    int64_t f_rx_ns = 0;
+    int64_t f_res_ns = 0;
+};
+
 /* ============================================================
  * ProfilingSink -- Raft 로직과 무관한 계측 상태를 한 곳에 모은다.
  *
@@ -100,6 +119,30 @@ struct ApplyTimings {
     int64_t storage_write_ns = 0;
     int64_t storage_sync_ns = 0;   /* StorageIO 중 fdatasync. push 된 배치는 팔로워의 장치 flush (= StorageIO) */
 
+    /* AENet 분해 (2026-11-24, 진단용 -- 항등식 밖). 7항의 합이 AENet 이다 (clamp 오차 제외).
+     * RDMA 전송에서만 채워지고, TCP 나 폴백 표본이면 전부 0 이다.
+     *
+     *   리더                                       팔로워
+     *   A  t_rep (AE_RT 시작)
+     *   B  call_peer 진입 (직렬화 끝)
+     *   C  call_mu 획득
+     *   D  요청 post_send 반환 ───────────────▶  a  요청 RECV 완료를 꺼냄
+     *                                             b  handle_append_entries 호출 직전
+     *                                             (R2: 핸들러 본체)
+     *                                             d  응답 post_send 직전
+     *   E  응답 RECV 완료를 꺼냄 ◀─────────────
+     *   F  응답 from_proto 끝 (AE_RT 끝)
+     *
+     * ae_wire 는 전송 양방향과 양쪽의 CQE 감지 대기(스핀이 늦게 본 시간)를 합친 것이다.
+     * 둘을 나누려면 NIC completion 타임스탬프가 필요하다 (2단계). */
+    int64_t ae_l_ser_ns = 0;    /* A->B  리더 proto 직렬화 */
+    int64_t ae_l_lock_ns = 0;   /* B->C  call_mu 대기 */
+    int64_t ae_l_enc_ns = 0;    /* C->D  프레임 memcpy + post_send */
+    int64_t ae_wire_ns = 0;     /* (E-D) - (d-a)  전송 + CQE 감지 */
+    int64_t ae_f_rx_ns = 0;     /* a->b  팔로워 수신 측 decode/parse */
+    int64_t ae_f_tx_ns = 0;     /* (d-a) - R2 - f_rx  팔로워 송신 측 (unlock, 직렬화, 프레임) */
+    int64_t ae_l_rx_ns = 0;     /* E->F  리더 수신 측 decode/parse */
+
     /* QuorumWait = replicate - max(AE 송신까지, AE 전 복사/push 대기) - AE_RT, clamp >= 0.
      * 쿼럼 팔로워의 응답을 받은 뒤 Lock C -> matchIndex 갱신 -> commitIndex 전진 (커밋 부기).
      * 송신 전 구간은 LHandler 로 간다 (2026-11-20). */
@@ -124,6 +167,7 @@ struct ReplSample {
     int64_t storage_write_ns = 0; /* storage_copy_ns 중 pwrite 합 (destination 만) */
     int64_t storage_sync_ns = 0;  /* storage_copy_ns 중 fdatasync */
     int64_t send_ns = 0;          /* 이 AE 의 송신 시각 (AE_RT 시작, steady_clock epoch ns). 0 = 모름 */
+    AeNetSplit ae_split;          /* AENet 분해 (진단용). RDMA 가 아니면 전부 0 */
     bool leader_side = false;
     /* push 모드에서 팔로워가 pull을 건너뛴 배치 (DECISIONS.md D20). 이때
      * write_pba_rt_ns / storage_copy_ns는 push 대기(Lock A 종료 -> 그 팔로워의

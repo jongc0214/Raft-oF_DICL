@@ -7,13 +7,18 @@
  *
  * ---- 와이어 프레이밍 ----
  * SEND 한 번이 메시지 하나다 (하드웨어가 경계를 지킨다).
- *   요청:  [u32 method_len][u32 body_len][method][body]
- *   응답:  [u32 err_len   ][u32 body_len][err   ][body]
+ *   요청:  [u32 method_len][u32 body_len][u64 residence][method][body]
+ *   응답:  [u32 err_len   ][u32 body_len][u64 residence][err   ][body]
+ * residence 는 RAFT_TIMING=1 빌드에만 있다 (0 이면 헤더는 길이 필드 두 개, 8B). 응답에서만 쓰고
+ * 서버가 요청 RECV 완료를 꺼낸 순간부터 응답 post_send 직전까지의 ns 다 (AENet 분해용,
+ * 2026-11-24). 요청에서는 0. 헤더 크기가 RAFT_TIMING 에 따라 다르므로 raft_node, raft_client,
+ * blockcopy 서버를 같은 설정으로 빌드해야 한다 (섞으면 프레임을 잘못 읽는다).
  * 길이는 빅엔디언 -- 이 프로젝트의 와이어 규약이다 (온-디스크 링은 LE,
  * 혼동하지 말 것: core/include/raft_basics.h 주석 참고).
  * err_len > 0 이면 body 는 비어 있고 클라이언트가 예외를 던진다.
  * ============================================================ */
 #include "raft_rdma_transport.h"
+#include "raft_basics.h"   /* RAFT_TIMING 기본값 */
 
 #include <infiniband/verbs.h>
 #include <rdma/rdma_cma.h>
@@ -40,8 +45,25 @@ namespace nvmeof_raft {
 
 namespace {
 
-/* 프레임 헤더: 길이 필드 두 개 */
+/* 프레임 헤더: 길이 필드 두 개 (+ RAFT_TIMING=1 이면 residence u64) */
+#if RAFT_TIMING
+constexpr size_t kHdrBytes = 16;
+constexpr size_t kResidenceOff = 8;
+#else
 constexpr size_t kHdrBytes = 8;
+#endif
+
+/* AENet 분해용 시각 (raft_rdma_transport.h 의 RdmaCallStamps 주석).
+ * RAFT_TIMING=0 이면 시각을 찍지 않고 헤더에 residence 자리도 없다: 아래 둘은 0 으로 남는다. */
+thread_local RdmaCallStamps t_call_stamps;
+thread_local int64_t t_serve_recv_ns = 0;
+
+#if RAFT_TIMING
+int64_t stamp_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+#endif
 
 /* 완료를 기다리는 한 번의 poll 간격. stop_flag 확인 주기이기도 하다. */
 constexpr int kPollSliceMs = 200;
@@ -100,6 +122,17 @@ uint32_t get_be32(const uint8_t *p) {
     return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
            (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 }
+
+#if RAFT_TIMING
+void put_be64(uint8_t *p, uint64_t v) {
+    put_be32(p, static_cast<uint32_t>(v >> 32));
+    put_be32(p + 4, static_cast<uint32_t>(v));
+}
+
+uint64_t get_be64(const uint8_t *p) {
+    return (static_cast<uint64_t>(get_be32(p)) << 32) | get_be32(p + 4);
+}
+#endif
 
 [[noreturn]] void fail(const std::string &what) {
     throw std::runtime_error("rdma: " + what + ": " + std::strerror(errno));
@@ -298,11 +331,26 @@ size_t encode_frame(RdmaConn *c, const std::string &head, const std::vector<uint
     }
     put_be32(c->send_buf, static_cast<uint32_t>(head.size()));
     put_be32(c->send_buf + 4, static_cast<uint32_t>(body.size()));
+#if RAFT_TIMING
+    put_be64(c->send_buf + kResidenceOff, 0);
+#endif
     std::memcpy(c->send_buf + kHdrBytes, head.data(), head.size());
     if (!body.empty()) {
         std::memcpy(c->send_buf + kHdrBytes + head.size(), body.data(), body.size());
     }
     return total;
+}
+
+/* 서버: 응답 post_send 직전에 체류 시간을 헤더에 덮어쓴다. recv_ns == 0 (모름) 이면 0 그대로 */
+void stamp_residence(RdmaConn *c, int64_t recv_ns) {
+#if RAFT_TIMING
+    if (recv_ns != 0) {
+        put_be64(c->send_buf + kResidenceOff, static_cast<uint64_t>(stamp_now_ns() - recv_ns));
+    }
+#else
+    (void)c;
+    (void)recv_ns;
+#endif
 }
 
 /* recv_buf 의 프레임을 분해한다. 길이가 버퍼를 넘으면 예외. */
@@ -458,9 +506,16 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
         throw std::runtime_error("rdma_invoke: null handle");
     }
     std::lock_guard<std::mutex> lk(h->conn.call_mu);
+#if RAFT_TIMING
+    RdmaCallStamps st;
+    st.locked_ns = stamp_now_ns();
+#endif
 
     size_t len = encode_frame(&h->conn, method, req_body);
     post_send(&h->conn, len);
+#if RAFT_TIMING
+    st.posted_ns = stamp_now_ns();
+#endif
 
     /* SEND 완료와 RECV 완료를 각각 기다린다. 순서는 보장되지 않으므로
      * opcode 로 분류한다 (커넥션당 1건이라 둘뿐이다). */
@@ -475,6 +530,9 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
         if (wc.opcode == IBV_WC_RECV) {
             got_recv = true;
             received = wc.byte_len;
+#if RAFT_TIMING
+            st.recv_ns = stamp_now_ns();
+#endif
         } else {
             got_send = true;
         }
@@ -483,6 +541,10 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
     std::string err;
     std::vector<uint8_t> body;
     decode_frame(&h->conn, received, err, body);
+#if RAFT_TIMING
+    st.peer_residence_ns = static_cast<int64_t>(get_be64(h->conn.recv_buf + kResidenceOff));
+    t_call_stamps = st;
+#endif
 
     /* 다음 호출을 위한 recv 를 즉시 다시 깔아 둔다 */
     post_recv(&h->conn);
@@ -512,6 +574,9 @@ void serve_rdma_connection(RdmaConn *c, const char *tag,
             if (wc.opcode != IBV_WC_RECV) {
                 continue;   /* 직전 응답의 SEND 완료 */
             }
+#if RAFT_TIMING
+            t_serve_recv_ns = stamp_now_ns();
+#endif
 
             std::string method;
             std::vector<uint8_t> body;
@@ -532,6 +597,7 @@ void serve_rdma_connection(RdmaConn *c, const char *tag,
             post_recv(c);
 
             size_t len = encode_frame(c, err, err.empty() ? rsp_body : std::vector<uint8_t>{});
+            stamp_residence(c, t_serve_recv_ns);
             post_send(c, len);
 
             if (!err.empty()) {
@@ -652,8 +718,8 @@ namespace {
  * serve_rdma_connection 과 같은 순서다. 연결당 진행 중 요청은 하나라 send_buf 를 같이 쓰지
  * 않지만, 폴러와 다른 스레드가 같은 QP 에 post 하므로 reply_mu 로 묶는다. */
 RpcReply make_polled_reply(const std::shared_ptr<RdmaConn> &c, const char *tag,
-                           const std::string &method) {
-    return [c, tag, method](const std::string &err, const std::vector<uint8_t> &rsp_body) {
+                           const std::string &method, int64_t recv_ns) {
+    return [c, tag, method, recv_ns](const std::string &err, const std::vector<uint8_t> &rsp_body) {
         std::lock_guard<std::mutex> g(c->reply_mu);
         if (c->stop.load()) {
             return;   /* 끊긴 연결: 버린다 */
@@ -661,6 +727,7 @@ RpcReply make_polled_reply(const std::shared_ptr<RdmaConn> &c, const char *tag,
         try {
             post_recv(c.get());
             size_t len = encode_frame(c.get(), err, err.empty() ? rsp_body : std::vector<uint8_t>{});
+            stamp_residence(c.get(), recv_ns);
             post_send(c.get(), len);
         } catch (const std::exception &e) {
             c->stop.store(true);
@@ -783,6 +850,11 @@ void run_rdma_listener_polled(const std::string &bind_host, int port, const char
                 continue;
             }
             if (wc.opcode != IBV_WC_RECV) { i++; continue; }   /* 직전 응답의 SEND 완료 */
+#if RAFT_TIMING
+            const int64_t recv_ns = stamp_now_ns();
+#else
+            const int64_t recv_ns = 0;
+#endif
 
             std::string method;
             std::vector<uint8_t> body;
@@ -795,7 +867,7 @@ void run_rdma_listener_polled(const std::string &bind_host, int port, const char
                 continue;
             }
 
-            RpcReply reply = make_polled_reply(c, tag, method);
+            RpcReply reply = make_polled_reply(c, tag, method, recv_ns);
             AsyncDispatchResult res = AsyncDispatchResult::Handled;
             try {
                 res = async_dispatch(method, body, reply);
@@ -805,7 +877,8 @@ void run_rdma_listener_polled(const std::string &bind_host, int port, const char
             if (res == AsyncDispatchResult::Promote) {
                 /* 전용 스레드로: 이 요청을 sync_dispatch 로 처리하고 기존 루프를 돈다 */
                 active.erase(active.begin() + static_cast<long>(i));
-                promoted.emplace_back([c, tag, &sync_dispatch, method, body, reply]() {
+                promoted.emplace_back([c, tag, &sync_dispatch, method, body, reply, recv_ns]() {
+                    t_serve_recv_ns = recv_ns;   /* 승격된 첫 요청도 F_rx 를 잴 수 있게 */
                     std::string err;
                     std::vector<uint8_t> rsp_body;
                     try {
@@ -835,6 +908,10 @@ void run_rdma_listener_polled(const std::string &bind_host, int port, const char
     rdma_destroy_id(listener);
     rdma_destroy_event_channel(ec);
 }
+
+const RdmaCallStamps &rdma_last_call_stamps() { return t_call_stamps; }
+
+int64_t rdma_serve_recv_ns() { return t_serve_recv_ns; }
 
 bool rdma_devices_available() {
     int num = 0;

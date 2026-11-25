@@ -506,6 +506,7 @@ void Server::append_entries_worker(int fi, [[maybe_unused]] ReplSink *sink, bool
                 sample.storage_sync_ns = rsp.storage_sync_ns;
             }
             sample.ae_rt_ns = rt_ns;
+            sample.ae_split = rsp.ae_split;
             /* 송신 시각: derive 가 t_repl 과의 차이(송신 전 구간)를 LHandler 로 보낸다 */
             sample.send_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  t_rep.time_since_epoch()).count();

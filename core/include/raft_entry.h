@@ -2,6 +2,7 @@
 #define RAFT_ENTRY_HPP
 
 #include "cached_fd.h"   /* Extent (blockio/cached_fd.h) -- push 모드 AE 응답이 싣는다 */
+#include "raft_timings.h"   /* AeNetSplit -- AE 응답이 싣는다 */
 
 #include <cstdint>
 #include <vector>
@@ -249,6 +250,11 @@ struct AppendEntriesResponse {
      * -push-devices가 엉뚱한 볼륨을 가리키지 않는지 확인한다. */
     std::vector<Extent> extent_map;
     std::string volume_wwid;
+
+    /* AENet 분해 (2026-11-24, 진단용). f_rx_ns 만 와이어에 실리고(팔로워가 채움),
+     * 나머지는 리더의 RpcRaftTransport::append_entries 가 전송 계층 시각으로 채운다.
+     * RDMA 전송이 아니면 전부 0. */
+    AeNetSplit ae_split;
 };
 
 /* ============================================================
@@ -289,6 +295,14 @@ struct ClientApplyTimedResponse {
     int64_t storage_read_ns = 0;    /* StorageIO 중 pread 합 */
     int64_t storage_write_ns = 0;   /* StorageIO 중 pwrite 합 */
     int64_t storage_sync_ns = 0;    /* StorageIO 중 fdatasync */
+    /* AENet 분해 (진단용, ApplyTimings 의 ae_* 와 같은 값) */
+    int64_t ae_l_ser_ns = 0;
+    int64_t ae_l_lock_ns = 0;
+    int64_t ae_l_enc_ns = 0;
+    int64_t ae_wire_ns = 0;
+    int64_t ae_f_rx_ns = 0;
+    int64_t ae_f_tx_ns = 0;
+    int64_t ae_l_rx_ns = 0;
 };
 
 struct ClientEchoRequest {

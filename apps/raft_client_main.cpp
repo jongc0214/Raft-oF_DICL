@@ -284,12 +284,19 @@ int main(int argc, char **argv) {
          *   StorageIO - (SRead + SWrite + SSync) = 워커 생성/join + 버퍼 풀 등 서버 내부.
          * normal 모드는 SRead=0, SWrite=팔로워 자기 링 쓰기, SSync=그 fdatasync.
          *
+         * Ae* 는 AENet 분해다 (진단용, residual 뒤에 둬서 기존 열 순서를 안 바꾼다).
+         * 리더 직렬화 / call_mu 대기 / 프레임+post / 전송+CQE 감지 / 팔로워 수신 /
+         * 팔로워 송신 / 리더 수신 이고, AeResid = AENet - (7항 합) 이 검산이다.
+         * RDMA 전송에서만 채워진다 (TCP 면 7항 0, AeResid = AENet).
+         * 정의: core/include/raft_timings.h 의 ApplyTimings ae_*.
+         *
          * busy 재시도는 아래에서 continue 로 빠지므로 표본이 안 쌓인다.
          * 즉 표본 수 = **성공한 RPC 수**이고 n/batch 와 다를 수 있다. */
         static const char *kTimedTerms[] = {
             "Total", "LHandler", "LPersist", "AENet", "FHandler",
             "ReplNet", "StorageIO", "QuorumWait",
             "SRead", "SWrite", "SSync", "residual",
+            "AeLSer", "AeLLock", "AeLEnc", "AeWire", "AeFRx", "AeFTx", "AeLRx", "AeResid",
         };
         constexpr size_t kNTimedTerms = sizeof(kTimedTerms) / sizeof(kTimedTerms[0]);
         std::vector<int64_t> timed[kNTimedTerms];
@@ -332,6 +339,13 @@ int main(int argc, char **argv) {
                     rsp.storage_read_nanos(), rsp.storage_write_nanos(),
                     rsp.storage_sync_nanos(),
                     rsp.total_nanos() - sum7,
+                    rsp.ae_l_ser_nanos(), rsp.ae_l_lock_nanos(), rsp.ae_l_enc_nanos(),
+                    rsp.ae_wire_nanos(),  rsp.ae_f_rx_nanos(),   rsp.ae_f_tx_nanos(),
+                    rsp.ae_l_rx_nanos(),
+                    rsp.ae_net_nanos() - (rsp.ae_l_ser_nanos() + rsp.ae_l_lock_nanos() +
+                                          rsp.ae_l_enc_nanos() + rsp.ae_wire_nanos() +
+                                          rsp.ae_f_rx_nanos() + rsp.ae_f_tx_nanos() +
+                                          rsp.ae_l_rx_nanos()),
                 };
                 for (size_t k = 0; k < kNTimedTerms; k++) {
                     timed[k].push_back(vals[k]);

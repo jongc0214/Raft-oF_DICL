@@ -200,6 +200,19 @@ void derive_apply_timings(const ApplyWalls &w, ReplSink *sink,
         timings_clamp0(
             sample.ae_rt_ns -
             sample.r2_ns);
+
+    /* AENet 분해 (진단용, 항등식 밖). f_res 가 0 이면 RDMA 측정이 없는 표본(TCP / 폴백)이라
+     * 전부 0 으로 둔다. f_tx 만 R2 를 빼서 얻는다 -- 팔로워 체류(d-a) 중 핸들러 앞뒤 나머지. */
+    const AeNetSplit &as = sample.ae_split;
+    if (as.f_res_ns != 0) {
+        t.ae_l_ser_ns = as.l_ser_ns;
+        t.ae_l_lock_ns = as.l_lock_ns;
+        t.ae_l_enc_ns = as.l_enc_ns;
+        t.ae_wire_ns = as.wire_ns;
+        t.ae_f_rx_ns = as.f_rx_ns;
+        t.ae_f_tx_ns = timings_clamp0(as.f_res_ns - sample.r2_ns - as.f_rx_ns);
+        t.ae_l_rx_ns = as.l_rx_ns;
+    }
  
     /*
      * WritePBABatch 자체도 두 mode 모두:
