@@ -51,6 +51,15 @@ RpcRaftTransport::RpcRaftTransport(std::vector<PeerEndpoint> peers, RpcDial dial
 bool RpcRaftTransport::call_peer(int peer_index, const std::string &method,
                                   const std::vector<uint8_t> &req_body,
                                   std::vector<uint8_t> *out_rsp_body) {
+    return call_peer_with(
+        peer_index, method,
+        [&](RpcConn &c) { return c.invoke(method, req_body); },
+        out_rsp_body);
+}
+
+bool RpcRaftTransport::call_peer_with(int peer_index, const std::string &method,
+                                       const std::function<std::vector<uint8_t>(RpcConn &)> &invoke,
+                                       std::vector<uint8_t> *out_rsp_body) {
     if (peer_index < 0 || static_cast<size_t>(peer_index) >= peers_.size()) {
         return false;
     }
@@ -98,7 +107,7 @@ bool RpcRaftTransport::call_peer(int peer_index, const std::string &method,
     }
 
     try {
-        *out_rsp_body = conn->invoke(method, req_body);
+        *out_rsp_body = invoke(*conn);
         return true;
     } catch (const std::exception &e) {
         std::cerr << "[warn] Error calling " << method << " on " << id
@@ -128,16 +137,25 @@ bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest
 #if RAFT_TIMING
     const int64_t t_a = split_now_ns();   /* AENet 분해의 A (core 의 t_rep 직후) */
 #endif
+    /* body = AppendEntriesRequest proto 전체 (명령 바이트 포함). 직렬화는 전송 버퍼에 직접
+     * 한다 (L1: RDMA 는 등록된 send_buf 에, TCP 는 임시 vector 에). 여기서는 크기만 잰다. */
     rpcproto::AppendEntriesRequest proto_req;
     append_entries_request_to_proto(req, &proto_req);
-    std::vector<uint8_t> req_body(static_cast<size_t>(proto_req.ByteSizeLong()));
-    proto_req.SerializeToArray(req_body.data(), static_cast<int>(req_body.size()));
+    const size_t body_len = static_cast<size_t>(proto_req.ByteSizeLong());
 
     std::vector<uint8_t> rsp_body;
 #if RAFT_TIMING
     const int64_t t_b = split_now_ns();
 #endif
-    if (!call_peer(peer_index, rpc_method::kAppendEntries, req_body, &rsp_body)) {
+    const bool ok = call_peer_with(
+        peer_index, rpc_method::kAppendEntries,
+        [&](RpcConn &c) {
+            return c.invoke_fill(rpc_method::kAppendEntries, body_len, [&](uint8_t *dst) {
+                proto_req.SerializeWithCachedSizesToArray(dst);
+            });
+        },
+        &rsp_body);
+    if (!ok) {
         return false;
     }
 

@@ -14,12 +14,13 @@ namespace nvmeof_raft {
 
 /* AeNetSplit: AENet(= AE_RT - R2)을 구간별로 나눈 값. 모두 ns, 각자 자기 호스트 시계로 잰
  * 구간 길이다. 리더 쪽 시각 A~F, 팔로워 쪽 a~d 는 아래 ApplyTimings 의 ae_* 주석 참고.
- *   l_ser   A -> B  리더 proto 변환 + SerializeToArray
+ *   l_ser   A -> B  리더 proto 변환(명령 바이트 복사 포함) + ByteSizeLong
  *   l_lock  B -> C  call_peer 진입 -> call_mu 획득 (같은 피어로 가는 다른 RPC 대기)
- *   l_enc   C -> D  encode_frame memcpy + post_send
+ *   l_enc   C -> D  send_buf 에 직접 직렬화 + post_send
+ *                   (2026-11-24 L1 이후. 그 전에는 직렬화가 l_ser, memcpy 가 여기였다)
  *   wire    (E - D) - f_res  전송 양방향 + 양쪽 CQE 감지 대기
  *   l_rx    E -> F  응답 decode_frame + post_recv + ParseFromArray + from_proto
- *   f_rx    a -> b  팔로워 decode_frame + ParseFromArray + from_proto (와이어로 온다)
+ *   f_rx    a -> b  팔로워 ParseFromArray(recv_buf 에서 바로) + from_proto (와이어로 온다)
  *   f_res   a -> d  팔로워 체류 (RDMA 응답 헤더로 온다). f_tx = f_res - R2 - f_rx */
 struct AeNetSplit {
     int64_t l_ser_ns = 0;
@@ -135,9 +136,9 @@ struct ApplyTimings {
      *
      * ae_wire 는 전송 양방향과 양쪽의 CQE 감지 대기(스핀이 늦게 본 시간)를 합친 것이다.
      * 둘을 나누려면 NIC completion 타임스탬프가 필요하다 (2단계). */
-    int64_t ae_l_ser_ns = 0;    /* A->B  리더 proto 직렬화 */
+    int64_t ae_l_ser_ns = 0;    /* A->B  리더 proto 변환 */
     int64_t ae_l_lock_ns = 0;   /* B->C  call_mu 대기 */
-    int64_t ae_l_enc_ns = 0;    /* C->D  프레임 memcpy + post_send */
+    int64_t ae_l_enc_ns = 0;    /* C->D  send_buf 에 직렬화 + post_send */
     int64_t ae_wire_ns = 0;     /* (E-D) - (d-a)  전송 + CQE 감지 */
     int64_t ae_f_rx_ns = 0;     /* a->b  팔로워 수신 측 decode/parse */
     int64_t ae_f_tx_ns = 0;     /* (d-a) - R2 - f_rx  팔로워 송신 측 (unlock, 직렬화, 프레임) */

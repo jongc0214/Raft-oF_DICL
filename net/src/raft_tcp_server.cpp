@@ -27,7 +27,7 @@
 namespace nvmeof_raft {
 
 bool dispatch_client_method(const std::string &method,
-                                    const std::vector<uint8_t> &body,
+                                    RpcBody body,
                                     std::vector<uint8_t> &rsp_body,
                                     Server *server) {
     auto serialize = [&rsp_body](const auto &msg) {
@@ -197,10 +197,12 @@ static void pin_rpc_thread_once(const Server *server) {
 }
 
 bool dispatch_raft_method(Server *server, const std::string &method,
-                                  const std::vector<uint8_t> &body,
+                                  RpcBody body,
                                   std::vector<uint8_t> &rsp_body) {
     pin_rpc_thread_once(server);
     if (method == rpc_method::kAppendEntries) {
+        /* body = AppendEntriesRequest proto 전체 (명령 바이트 포함). RDMA 면 body 는 recv_buf 를
+         * 가리키므로 파싱이 recv_buf 에서 바로 읽는다 (L1, 중간 vector 복사 없음). */
         rpcproto::AppendEntriesRequest proto_req;
         proto_req.ParseFromArray(body.data(), static_cast<int>(body.size()));
         AppendEntriesRequest req;
@@ -327,7 +329,7 @@ static AsyncDispatchResult dispatch_client_async(Server *server, const std::stri
 
 void serve_connection(int fd, Server *server) {
     serve_rpc_connection(fd, "raft",
-        [server](const std::string &method, const std::vector<uint8_t> &body,
+        [server](const std::string &method, RpcBody body,
                  std::vector<uint8_t> &rsp_body) {
             return dispatch_raft_method(server, method, body, rsp_body);
         });
@@ -349,7 +351,7 @@ void run_raft_server(TransportKind kind, const std::string &bind_host, int port,
             [server](const std::string &method, std::vector<uint8_t> &body, const RpcReply &reply) {
                 return dispatch_client_async(server, method, body, reply);
             },
-            [server](const std::string &method, const std::vector<uint8_t> &body,
+            [server](const std::string &method, RpcBody body,
                      std::vector<uint8_t> &rsp_body) {
                 return dispatch_raft_method(server, method, body, rsp_body);
             },
@@ -362,7 +364,7 @@ void run_raft_server(TransportKind kind, const std::string &bind_host, int port,
         [server](const std::string &method, std::vector<uint8_t> &body, const RpcReply &reply) {
             return dispatch_client_async(server, method, body, reply);
         },
-        [server](const std::string &method, const std::vector<uint8_t> &body,
+        [server](const std::string &method, RpcBody body,
                  std::vector<uint8_t> &rsp_body) {
             return dispatch_raft_method(server, method, body, rsp_body);
         },

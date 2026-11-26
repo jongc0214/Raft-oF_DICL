@@ -322,23 +322,31 @@ bool wait_completion(RdmaConn *c, ibv_wc *wc, int timeout_ms,
     }
 }
 
-/* 요청/응답 프레임을 send_buf 에 채운다. 반환: 총 길이 */
-size_t encode_frame(RdmaConn *c, const std::string &head, const std::vector<uint8_t> &body) {
-    size_t total = kHdrBytes + head.size() + body.size();
+/* 프레임 헤더와 head 만 send_buf 에 쓴다. 반환: body 를 쓸 위치(send_buf 기준 오프셋).
+ * body 는 호출자가 그 자리에 body_len 바이트를 쓴다 -- encode_frame 처럼 복사하거나,
+ * rdma_invoke_fill 처럼 직렬화를 send_buf 위에서 직접 하거나. 총 길이 = 반환값 + body_len. */
+size_t encode_frame_head(RdmaConn *c, const std::string &head, size_t body_len) {
+    size_t total = kHdrBytes + head.size() + body_len;
     if (total > kRdmaMaxMessageBytes) {
         throw std::runtime_error("rdma: message too large (" + std::to_string(total) +
                                   " > " + std::to_string(kRdmaMaxMessageBytes) + ")");
     }
     put_be32(c->send_buf, static_cast<uint32_t>(head.size()));
-    put_be32(c->send_buf + 4, static_cast<uint32_t>(body.size()));
+    put_be32(c->send_buf + 4, static_cast<uint32_t>(body_len));
 #if RAFT_TIMING
     put_be64(c->send_buf + kResidenceOff, 0);
 #endif
     std::memcpy(c->send_buf + kHdrBytes, head.data(), head.size());
+    return kHdrBytes + head.size();
+}
+
+/* 요청/응답 프레임을 send_buf 에 채운다. 반환: 총 길이 */
+size_t encode_frame(RdmaConn *c, const std::string &head, const std::vector<uint8_t> &body) {
+    const size_t off = encode_frame_head(c, head, body.size());
     if (!body.empty()) {
-        std::memcpy(c->send_buf + kHdrBytes + head.size(), body.data(), body.size());
+        std::memcpy(c->send_buf + off, body.data(), body.size());
     }
-    return total;
+    return off + body.size();
 }
 
 /* 서버: 응답 post_send 직전에 체류 시간을 헤더에 덮어쓴다. recv_ns == 0 (모름) 이면 0 그대로 */
@@ -367,6 +375,24 @@ void decode_frame(const RdmaConn *c, uint32_t received,
     head.assign(reinterpret_cast<const char *>(c->recv_buf + kHdrBytes), head_len);
     body.assign(c->recv_buf + kHdrBytes + head_len,
                 c->recv_buf + kHdrBytes + head_len + body_len);
+}
+
+/* decode_frame 과 같지만 body 를 복사하지 않고 recv_buf 안을 가리킨다 (2026-11-24, L1).
+ * 다음 post_recv 전까지만 유효하다 -- serve_rdma_connection 은 디스패치가 끝난 뒤에
+ * post_recv 하므로 디스패치 동안은 안전하다. */
+void decode_frame_view(const RdmaConn *c, uint32_t received,
+                       std::string &head, const uint8_t **body, size_t *body_size) {
+    if (received < kHdrBytes) {
+        throw std::runtime_error("rdma: short frame");
+    }
+    uint32_t head_len = get_be32(c->recv_buf);
+    uint32_t body_len = get_be32(c->recv_buf + 4);
+    if (static_cast<size_t>(head_len) + body_len + kHdrBytes > received) {
+        throw std::runtime_error("rdma: truncated frame");
+    }
+    head.assign(reinterpret_cast<const char *>(c->recv_buf + kHdrBytes), head_len);
+    *body = c->recv_buf + kHdrBytes + head_len;
+    *body_size = body_len;
 }
 
 /* "host:port" -> addrinfo. rdma_resolve_addr 에 넘길 sockaddr 을 얻는다. */
@@ -502,6 +528,20 @@ void rdma_set_client_spin_us(int us) {
 std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
                                   const std::vector<uint8_t> &req_body,
                                   const char *err_prefix) {
+    return rdma_invoke_fill(
+        h, method, req_body.size(),
+        [&req_body](uint8_t *dst) {
+            if (!req_body.empty()) {
+                std::memcpy(dst, req_body.data(), req_body.size());
+            }
+        },
+        err_prefix);
+}
+
+std::vector<uint8_t> rdma_invoke_fill(RdmaClientHandle *h, const std::string &method,
+                                       size_t body_len,
+                                       const std::function<void(uint8_t *dst)> &fill,
+                                       const char *err_prefix) {
     if (h == nullptr) {
         throw std::runtime_error("rdma_invoke: null handle");
     }
@@ -511,8 +551,9 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
     st.locked_ns = stamp_now_ns();
 #endif
 
-    size_t len = encode_frame(&h->conn, method, req_body);
-    post_send(&h->conn, len);
+    const size_t body_off = encode_frame_head(&h->conn, method, body_len);
+    fill(h->conn.send_buf + body_off);
+    post_send(&h->conn, body_off + body_len);
 #if RAFT_TIMING
     st.posted_ns = stamp_now_ns();
 #endif
@@ -578,14 +619,16 @@ void serve_rdma_connection(RdmaConn *c, const char *tag,
             t_serve_recv_ns = stamp_now_ns();
 #endif
 
+            /* body 는 recv_buf 를 가리킨다 (복사 없음). 아래 post_recv 전까지 유효하다 */
             std::string method;
-            std::vector<uint8_t> body;
-            decode_frame(c, wc.byte_len, method, body);
+            const uint8_t *body = nullptr;
+            size_t body_size = 0;
+            decode_frame_view(c, wc.byte_len, method, &body, &body_size);
 
             std::string err;
             std::vector<uint8_t> rsp_body;
             try {
-                if (!dispatch(method, body, rsp_body)) {
+                if (!dispatch(method, RpcBody(body, body_size), rsp_body)) {
                     err = "unregistered method: " + method;
                 }
             } catch (const std::exception &e) {

@@ -49,6 +49,22 @@ void send_http_connect_ok(int fd);
 
 void consume_http_connect_request(int fd);
 
+/* ---- 요청 body 뷰 (2026-11-24, L1) ---------------------------------------
+ * 디스패처가 받는 요청 body. 바이트를 소유하지 않는다 -- RDMA 서버는 recv_buf 를 그대로
+ * 가리키고(복사 없음), TCP 는 받은 vector 를 가리킨다. 디스패치가 끝날 때까지만 유효하다
+ * (RDMA 는 디스패치 뒤에 그 recv_buf 로 다음 요청을 받는다). 남겨야 할 바이트는 복사할 것.
+ * vector 에서 암시적으로 만들어지므로 vector 를 넘기던 호출부는 그대로 컴파일된다. */
+struct RpcBody {
+    RpcBody(const std::vector<uint8_t> &v) : ptr_(v.data()), len_(v.size()) {}   /* NOLINT: 암시적 변환 의도 */
+    RpcBody(const uint8_t *p, size_t n) : ptr_(p), len_(n) {}
+    const uint8_t *data() const { return ptr_; }
+    size_t size() const { return len_; }
+    bool empty() const { return len_ == 0; }
+private:
+    const uint8_t *ptr_;
+    size_t len_;
+};
+
 /* ---- 메서드 디스패처 ---------------------------------------------------
  * 요청 body(직렬화된 protobuf)를 받아 응답 body를 채운다.
  * 반환: 처리했으면 true, 등록되지 않은 메서드면 false
@@ -56,7 +72,7 @@ void consume_http_connect_request(int fd);
  * 예외를 던지면 그 메시지가 RPC 에러로 클라이언트에 전달된다. */
 using RpcMethodDispatcher =
     std::function<bool(const std::string &method,
-                       const std::vector<uint8_t> &req_body,
+                       RpcBody req_body,
                        std::vector<uint8_t> &rsp_body)>;
 
 /* ---- 커넥션 하나를 끝까지 처리한다 (커넥션당 스레드 하나) --------------

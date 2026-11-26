@@ -13,7 +13,7 @@ namespace nvmeof_raft {
 
 bool dispatch_blockcopy_method(blockcopy::BlockCopyServer *bcs,
                                        const std::string &method,
-                                       const std::vector<uint8_t> &body,
+                                       RpcBody body,
                                        std::vector<uint8_t> &rsp_body) {
     if (method == rpc_method::kWritePBABatch) {
         rpcproto::WritePBABatchRequest proto_req;
@@ -33,7 +33,7 @@ bool dispatch_blockcopy_method(blockcopy::BlockCopyServer *bcs,
 
 void blockcopy_serve_connection(int fd, blockcopy::BlockCopyServer *bcs) {
     serve_rpc_connection(fd, "blockcopy",
-        [bcs](const std::string &method, const std::vector<uint8_t> &body,
+        [bcs](const std::string &method, RpcBody body,
               std::vector<uint8_t> &rsp_body) {
             return dispatch_blockcopy_method(bcs, method, body, rsp_body);
         });
@@ -51,7 +51,7 @@ void run_blockcopy_server(TransportKind kind, const std::string &bind_host, int 
                            std::atomic<bool> *stop_flag) {
     if (kind == TransportKind::Rdma) {
         run_rdma_listener(bind_host, port, "blockcopy",
-            [bcs](const std::string &method, const std::vector<uint8_t> &body,
+            [bcs](const std::string &method, RpcBody body,
                   std::vector<uint8_t> &rsp_body) {
                 return dispatch_blockcopy_method(bcs, method, body, rsp_body);
             },

@@ -64,6 +64,13 @@ private:
                    const std::vector<uint8_t> &req_body,
                    std::vector<uint8_t> *out_rsp_body);
 
+    /* call_peer 의 일반형: 맺어진 커넥션으로 invoke 를 부르는 부분만 호출자가 정한다
+     * (append_entries 는 invoke_fill 로 body 를 전송 버퍼에 직접 쓴다). dial/backoff/
+     * 실패 시 커넥션 버리기는 같다. */
+    bool call_peer_with(int peer_index, const std::string &method,
+                        const std::function<std::vector<uint8_t>(RpcConn &)> &invoke,
+                        std::vector<uint8_t> *out_rsp_body);
+
     RpcDial dial_;
     std::mutex mu_;
     std::vector<Peer> peers_;

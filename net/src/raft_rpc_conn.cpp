@@ -41,6 +41,11 @@ public:
         return rdma_invoke(h_, method, req_body);
     }
 
+    std::vector<uint8_t> invoke_fill(const std::string &method, size_t body_len,
+                                      const RpcBodyFill &fill) override {
+        return rdma_invoke_fill(h_, method, body_len, fill);
+    }
+
 private:
     RdmaClientHandle *h_;
 };

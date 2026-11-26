@@ -74,6 +74,13 @@ std::vector<uint8_t> rdma_invoke(RdmaClientHandle *h, const std::string &method,
                                   const std::vector<uint8_t> &req_body,
                                   const char *err_prefix = "remote error: ");
 
+/* rdma_invoke 와 같지만 body 를 fill 이 send_buf 에 직접 쓴다 (2026-11-24, L1). fill 은
+ * body_len 바이트를 정확히 쓴다. 호출자가 직렬화를 send_buf 위에서 하므로 중간 버퍼가 없다. */
+std::vector<uint8_t> rdma_invoke_fill(RdmaClientHandle *h, const std::string &method,
+                                       size_t body_len,
+                                       const std::function<void(uint8_t *dst)> &fill,
+                                       const char *err_prefix = "remote error: ");
+
 /* ============================================================
  * AENet 분해용 전송 계층 타임스탬프 (2026-11-24, 1단계).
  * 시각은 전부 steady_clock epoch ns 이고, 이 프로세스 안에서만 뺀다 (호스트 간 시계 동기화 불필요).

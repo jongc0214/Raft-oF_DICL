@@ -37,7 +37,7 @@ namespace nvmeof_raft {
  * WritePBA(단건)는 서버 측 구현이 storage/raft_blockcopy_server.h에 있으나
  * proto 메시지가 없어 도달할 수 없다. GetTime/ResetTime은 구현도 없다
  * (DECISIONS.md 참고 -- 당장 필요하지 않다). */
-bool dispatch_blockcopy_method(blockcopy::BlockCopyServer *bcs, const std::string &method, const std::vector<uint8_t> &body, std::vector<uint8_t> &rsp_body);
+bool dispatch_blockcopy_method(blockcopy::BlockCopyServer *bcs, const std::string &method, RpcBody body, std::vector<uint8_t> &rsp_body);
 
 void blockcopy_serve_connection(int fd, blockcopy::BlockCopyServer *bcs);
 

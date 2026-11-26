@@ -27,7 +27,7 @@ int apply_busy_retry_after_ms();
  *
  * 반환: 처리했으면 true, 모르는 메서드면 false.
  * ============================================================ */
-bool dispatch_client_method(const std::string &method, const std::vector<uint8_t> &body, std::vector<uint8_t> &rsp_body, Server *server);
+bool dispatch_client_method(const std::string &method, RpcBody body, std::vector<uint8_t> &rsp_body, Server *server);
 
 /* ============================================================
  * Raft 노드의 메서드 디스패치.
@@ -36,7 +36,7 @@ bool dispatch_client_method(const std::string &method, const std::vector<uint8_t
  * raft_rpc_listener.h가 스토리지 서버와 공유한다. 여기 남는 것은
  * "메서드 이름 -> 핸들러" 매핑뿐이다.
  * ============================================================ */
-bool dispatch_raft_method(Server *server, const std::string &method, const std::vector<uint8_t> &body, std::vector<uint8_t> &rsp_body);
+bool dispatch_raft_method(Server *server, const std::string &method, RpcBody body, std::vector<uint8_t> &rsp_body);
 
 /* 커넥션 하나를 처리한다 (fd 소유권을 넘겨받아 닫는다). */
 void serve_connection(int fd, Server *server);
