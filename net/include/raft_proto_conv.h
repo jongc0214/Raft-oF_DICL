@@ -3,6 +3,8 @@
 
 #include "raft_entry.h"
 
+#include <cstring>
+#include <stdexcept>
 #include <vector>
 #include "raft_blockcopy_server.h"
 #include "rpcproto.pb.h"
@@ -50,10 +52,11 @@ inline Extent ring_extent_from_proto(const rpcproto::RingExtent &p) {
     return Extent{p.logical(), p.physical(), p.length()};
 }
 
-inline void entry_meta_to_proto(const EntryMeta &g, rpcproto::EntryMeta *p) {
+inline void entry_meta_to_proto(const EntryMeta &g, rpcproto::EntryMeta *p,
+                                bool with_command = true) {
     p->set_term(g.term);
     p->set_cmd_len(g.cmd_len);
-    if (!g.command.empty()) {
+    if (with_command && !g.command.empty()) {
         p->set_command(g.command.data(), g.command.size());
     }
 }
@@ -149,8 +152,11 @@ inline void request_vote_response_from_proto(const rpcproto::RequestVoteResponse
  * Conversions: AppendEntries (hot path, 원본 그대로)
  * ============================================================ */
 
+/* with_commands = false: EntryMeta.command 를 proto 에 싣지 않는다. RPC 경로는 명령 바이트를
+ * proto 밖의 payload 로 보낸다 (아래 AE body 형식). */
 inline void append_entries_request_to_proto(const AppendEntriesRequest &g,
-                                             rpcproto::AppendEntriesRequest *p) {
+                                             rpcproto::AppendEntriesRequest *p,
+                                             bool with_commands = true) {
     p->set_term(g.rpc.term);
     p->set_leader_id(g.leader_id);
     p->set_prev_log_index(g.prev_log_index);
@@ -168,8 +174,79 @@ inline void append_entries_request_to_proto(const AppendEntriesRequest &g,
 
     p->clear_entry_metas();
     for (const auto &m : g.entry_metas) {
-        entry_meta_to_proto(m, p->add_entry_metas());
+        entry_meta_to_proto(m, p->add_entry_metas(), with_commands);
     }
+}
+
+/* ============================================================
+ * AppendEntries 요청 body 형식 (2026-11-24, L2 -- TCP/RDMA 공통)
+ *
+ *   [u32 BE meta_len][AppendEntriesRequest proto (meta_len B)][payload]
+ *
+ * payload 는 정상경로 명령 바이트를 entry_metas 순서대로 이어 붙인 것이고, proto 의
+ * EntryMeta.command 는 비운다 (i 번째 조각의 길이 = cmd_len). 바이트를 protobuf 밖에 두는
+ * 이유: bytes 필드는 std::string 을 소유해서 리더는 proto 로 한 번, 직렬화로 한 번 더
+ * 복사하고 팔로워는 파싱과 from_proto 에서 두 번 복사한다. 밖에 두면 리더는 전송 버퍼로
+ * 한 번 모아 쓰고(gather), 팔로워는 받은 버퍼를 그대로 가리킨다. 블록 복사 모드는 payload 가
+ * 비어 있다.
+ * ============================================================ */
+constexpr size_t kAeBodyHdrBytes = 4;
+
+/* payload 크기 (entry_metas[i].command 길이의 합) */
+inline size_t append_entries_payload_bytes(const AppendEntriesRequest &g) {
+    size_t n = 0;
+    for (const auto &m : g.entry_metas) {
+        n += m.command.size();
+    }
+    return n;
+}
+
+/* dst 에 body 전체를 쓴다. meta 는 with_commands = false 로 만든 proto, meta_len 은 그
+ * ByteSizeLong(). dst 크기 = kAeBodyHdrBytes + meta_len + append_entries_payload_bytes(g). */
+/* 앞부분: [meta_len][메타 proto]. 반환 = payload 를 쓸 위치 */
+inline uint8_t *append_entries_body_write_meta(uint8_t *dst, const rpcproto::AppendEntriesRequest &meta,
+                                               size_t meta_len) {
+    dst[0] = static_cast<uint8_t>(meta_len >> 24);
+    dst[1] = static_cast<uint8_t>(meta_len >> 16);
+    dst[2] = static_cast<uint8_t>(meta_len >> 8);
+    dst[3] = static_cast<uint8_t>(meta_len);
+    meta.SerializeWithCachedSizesToArray(dst + kAeBodyHdrBytes);
+    return dst + kAeBodyHdrBytes + meta_len;
+}
+
+/* 뒷부분: 명령 바이트를 entry_metas 순서대로 이어 붙인다 (gather 복사) */
+inline void append_entries_body_write_payload(uint8_t *out, const AppendEntriesRequest &g) {
+    for (const auto &m : g.entry_metas) {
+        if (!m.command.empty()) {
+            std::memcpy(out, m.command.data(), m.command.size());
+            out += m.command.size();
+        }
+    }
+}
+
+inline void append_entries_body_write(uint8_t *dst, const rpcproto::AppendEntriesRequest &meta,
+                                      size_t meta_len, const AppendEntriesRequest &g) {
+    append_entries_body_write_payload(append_entries_body_write_meta(dst, meta, meta_len), g);
+}
+
+/* body 를 메타 proto 와 payload 뷰로 나눈다. payload 는 body 를 가리킨다 (복사 없음).
+ * 형식이 틀리면 예외 (RPC 에러로 리더에게 간다). */
+inline void append_entries_body_parse(const uint8_t *body, size_t len,
+                                      rpcproto::AppendEntriesRequest *meta,
+                                      const uint8_t **payload, size_t *payload_len) {
+    if (len < kAeBodyHdrBytes) {
+        throw std::runtime_error("AppendEntries: short body");
+    }
+    const size_t meta_len = (static_cast<size_t>(body[0]) << 24) | (static_cast<size_t>(body[1]) << 16) |
+                            (static_cast<size_t>(body[2]) << 8) | static_cast<size_t>(body[3]);
+    if (kAeBodyHdrBytes + meta_len > len) {
+        throw std::runtime_error("AppendEntries: meta_len exceeds body");
+    }
+    if (!meta->ParseFromArray(body + kAeBodyHdrBytes, static_cast<int>(meta_len))) {
+        throw std::runtime_error("AppendEntries: bad meta proto");
+    }
+    *payload = body + kAeBodyHdrBytes + meta_len;
+    *payload_len = len - kAeBodyHdrBytes - meta_len;
 }
 
 inline void append_entries_request_from_proto(const rpcproto::AppendEntriesRequest &p,
@@ -204,6 +281,9 @@ inline void append_entries_response_to_proto(const AppendEntriesResponse &g,
     p->set_conflict_index(g.conflict_index);
     p->set_handler_duration_nanos(g.handler_duration_ns);
     p->set_f_rx_nanos(g.ae_split.f_rx_ns);
+    p->set_f_copy_nanos(g.ae_split.f_copy_ns);
+    p->set_f_des_nanos(g.ae_split.f_des_ns);
+    p->set_f_pcopy_nanos(g.ae_split.f_pcopy_ns);
     p->set_write_pba_rt_nanos(g.write_pba_rt_ns);
     p->set_storage_copy_nanos(g.storage_copy_ns);
     p->set_push_map_hash(g.push_map_hash);
@@ -225,6 +305,9 @@ inline void append_entries_response_from_proto(const rpcproto::AppendEntriesResp
     g.conflict_index = p.conflict_index();
     g.handler_duration_ns = p.handler_duration_nanos();
     g.ae_split.f_rx_ns = p.f_rx_nanos();
+    g.ae_split.f_copy_ns = p.f_copy_nanos();
+    g.ae_split.f_des_ns = p.f_des_nanos();
+    g.ae_split.f_pcopy_ns = p.f_pcopy_nanos();
     g.write_pba_rt_ns = p.write_pba_rt_nanos();
     g.storage_copy_ns = p.storage_copy_nanos();
     g.storage_read_ns = p.storage_read_nanos();
@@ -303,6 +386,13 @@ inline void client_apply_timed_response_to_proto(const ClientApplyTimedResponse 
     p->set_ae_f_rx_nanos(g.ae_f_rx_ns);
     p->set_ae_f_tx_nanos(g.ae_f_tx_ns);
     p->set_ae_l_rx_nanos(g.ae_l_rx_ns);
+    p->set_ae_l_conv_nanos(g.ae_l_conv_ns);
+    p->set_ae_l_copy_nanos(g.ae_l_copy_ns);
+    p->set_ae_l_fill_nanos(g.ae_l_fill_ns);
+    p->set_ae_l_pcopy_nanos(g.ae_l_pcopy_ns);
+    p->set_ae_f_copy_nanos(g.ae_f_copy_ns);
+    p->set_ae_f_des_nanos(g.ae_f_des_ns);
+    p->set_ae_f_pcopy_nanos(g.ae_f_pcopy_ns);
 }
 
 inline void client_apply_timed_response_from_proto(const rpcproto::ClientApplyTimedResponse &p,
@@ -328,6 +418,13 @@ inline void client_apply_timed_response_from_proto(const rpcproto::ClientApplyTi
     g.ae_f_rx_ns = p.ae_f_rx_nanos();
     g.ae_f_tx_ns = p.ae_f_tx_nanos();
     g.ae_l_rx_ns = p.ae_l_rx_nanos();
+    g.ae_l_conv_ns = p.ae_l_conv_nanos();
+    g.ae_l_copy_ns = p.ae_l_copy_nanos();
+    g.ae_l_fill_ns = p.ae_l_fill_nanos();
+    g.ae_l_pcopy_ns = p.ae_l_pcopy_nanos();
+    g.ae_f_copy_ns = p.ae_f_copy_nanos();
+    g.ae_f_des_ns = p.ae_f_des_nanos();
+    g.ae_f_pcopy_ns = p.ae_f_pcopy_nanos();
 }
 
 inline void client_echo_request_to_proto(const ClientEchoRequest &g,

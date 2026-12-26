@@ -41,8 +41,16 @@ public:
     std::vector<uint8_t>::const_iterator end() const { return vec().end(); }
     void clear() { p_.reset(); }
 
+    /* 임시 vector 를 만들어 set 으로 옮기지 않고 공유 버퍼 안에서 바로 만든다 (2026-11-26:
+     * 임시를 옮긴 뒤 소멸시키는 모양이 GCC13 -O3 에서 -Wfree-nonheap-object 오탐을 냈다) */
     template <class It>
-    void assign(It first, It last) { set(std::vector<uint8_t>(first, last)); }
+    void assign(It first, It last) {
+        if (first == last) {
+            p_.reset();
+        } else {
+            p_ = std::make_shared<const std::vector<uint8_t>>(first, last);
+        }
+    }
     void assign(size_t n, uint8_t v) { set(std::vector<uint8_t>(n, v)); }
 
     /* StateMachine::apply 등 const vector& 를 받는 곳에 그대로 넘긴다 */
@@ -253,7 +261,7 @@ struct AppendEntriesResponse {
 
     /* AENet 분해 (2026-11-24, 진단용). f_rx_ns 만 와이어에 실리고(팔로워가 채움),
      * 나머지는 리더의 RpcRaftTransport::append_entries 가 전송 계층 시각으로 채운다.
-     * RDMA 전송이 아니면 전부 0. */
+     * RDMA·TCP 둘 다 채운다. 프로세스 안 하네스(전송 없음)나 RAFT_TIMING=0 이면 전부 0. */
     AeNetSplit ae_split;
 };
 
@@ -303,6 +311,13 @@ struct ClientApplyTimedResponse {
     int64_t ae_f_rx_ns = 0;
     int64_t ae_f_tx_ns = 0;
     int64_t ae_l_rx_ns = 0;
+    int64_t ae_l_conv_ns = 0;   /* [DIAG split] */
+    int64_t ae_l_copy_ns = 0;
+    int64_t ae_l_fill_ns = 0;
+    int64_t ae_l_pcopy_ns = 0;
+    int64_t ae_f_copy_ns = 0;
+    int64_t ae_f_des_ns = 0;
+    int64_t ae_f_pcopy_ns = 0;
 };
 
 struct ClientEchoRequest {

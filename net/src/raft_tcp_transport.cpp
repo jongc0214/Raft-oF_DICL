@@ -1,6 +1,8 @@
 #include "raft_tcp_transport.h"
 
+#include <chrono>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -93,19 +95,81 @@ RpcClientHandle::~RpcClientHandle(){
         }
     }
 
-std::vector<uint8_t> rpc_invoke(RpcClientHandle *h, const std::string &method,
-                                        const std::vector<uint8_t> &req_body,
-                                        const char *err_prefix) {   /* 기본값은 헤더에만 */
-    std::lock_guard<std::mutex> lk(h->call_mu);
-    uint64_t seq = h->next_seq++;
+namespace {
 
-    h->codec->write_request(method, seq, req_body);
+/* AENet 분해용 시각 (raft_rpc_conn.h 의 RpcCallStamps). RAFT_TIMING=0 이면 0 으로 남는다. */
+thread_local RpcCallStamps t_tcp_call_stamps;
+
+#if RAFT_TIMING
+int64_t tcp_stamp_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+#endif
+
+/* call_mu 를 잡은 뒤의 공통 부분. body 는 이미 채워져 있다.
+ * posted_ns 는 writev 직전 -- 요청을 커널에 넘기는 순간이라 커널 송신 경로부터는 AeWire 다
+ * (RDMA 의 post_send 와 같은 자리). recv_ns 는 응답 헤더를 다 읽은 순간. */
+std::vector<uint8_t> invoke_locked(RpcClientHandle *h, const std::string &method,
+                                   const uint8_t *body, size_t body_len,
+                                   const char *err_prefix, RpcCallStamps &st) {
+    uint64_t seq = h->next_seq++;
+#if RAFT_TIMING
+    st.posted_ns = tcp_stamp_now_ns();
+#endif
+    h->codec->write_request(method, seq, body, body_len);
     auto hdr = h->codec->read_response_header();
+#if RAFT_TIMING
+    st.recv_ns = tcp_stamp_now_ns();
+    st.peer_residence_ns = hdr.residence_ns;
+    t_tcp_call_stamps = st;
+#else
+    (void)st;
+#endif
     if (!hdr.error.empty()) {
         throw std::runtime_error(std::string(err_prefix) + hdr.error);
     }
     return h->codec->read_response_body();
 }
+
+} /* anonymous namespace */
+
+std::vector<uint8_t> rpc_invoke(RpcClientHandle *h, const std::string &method,
+                                        const std::vector<uint8_t> &req_body,
+                                        const char *err_prefix) {   /* 기본값은 헤더에만 */
+    std::lock_guard<std::mutex> lk(h->call_mu);
+    RpcCallStamps st;
+#if RAFT_TIMING
+    st.locked_ns = tcp_stamp_now_ns();
+#endif
+    return invoke_locked(h, method, req_body.data(), req_body.size(), err_prefix, st);
+}
+
+std::vector<uint8_t> rpc_invoke_fill(RpcClientHandle *h, const std::string &method, size_t body_len,
+                                     const std::function<void(uint8_t *dst)> &fill,
+                                     const char *err_prefix) {
+    std::lock_guard<std::mutex> lk(h->call_mu);
+    RpcCallStamps st;
+#if RAFT_TIMING
+    st.locked_ns = tcp_stamp_now_ns();
+#endif
+    /* 커넥션의 버퍼를 재사용한다 (RpcClientHandle::fill_buf 주석). new uint8_t[n] 은 0 으로
+     * 채우지 않는다 (vector(n) 과 달리) -- fill 이 전부 쓴다. */
+    if (h->fill_cap < body_len) {
+        h->fill_buf.reset(new uint8_t[body_len]);
+        h->fill_cap = body_len;
+    }
+#if RAFT_TIMING
+    st.framed_ns = tcp_stamp_now_ns();   /* [DIAG split] TCP 는 헤더를 writev 때 붙이므로 버퍼 준비까지 */
+#endif
+    fill(h->fill_buf.get());
+#if RAFT_TIMING
+    st.filled_ns = tcp_stamp_now_ns();   /* [DIAG split] */
+#endif
+    return invoke_locked(h, method, h->fill_buf.get(), body_len, err_prefix, st);
+}
+
+const RpcCallStamps &tcp_last_call_stamps() { return t_tcp_call_stamps; }
 
 RpcClientHandle *tcp_dial_http(const std::string &address) {
     size_t colon = address.rfind(':');

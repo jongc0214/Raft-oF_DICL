@@ -12,6 +12,13 @@
 #include <sys/uio.h>     /* struct iovec */
 #include <unistd.h>
 
+/* RAFT_TIMING 기본값. 이 헤더는 core 를 include 하지 않으므로 core/include/raft_basics.h 와
+ * 같은 기본값을 따로 둔다 (storage/raft_blockcopy_server.cpp 도 같다) -- 셋을 같이 바꿀 것.
+ * 보통은 빌드 플래그(-DRAFT_TIMING=0/1)가 정한다. */
+#ifndef RAFT_TIMING
+#define RAFT_TIMING 1
+#endif
+
 namespace nvmeof_raft {
 
 /* ============================================================
@@ -19,7 +26,11 @@ namespace nvmeof_raft {
  * 그대로 포팅)
  *
  * 요청 프레임: [method_len(2B, BE)][method][seq(8B, BE)][body_len(4B, BE)][body]
- * 응답 프레임: [seq(8B, BE)][error_len(2B, BE)][error][body_len(4B, BE)][body]
+ * 응답 프레임: [seq(8B, BE)][residence(8B, BE)][error_len(2B, BE)][error][body_len(4B, BE)][body]
+ *
+ * residence 는 RAFT_TIMING=1 빌드에만 있다 (AENet 분해용, 2026-11-24): 서버가 요청 body 를 다
+ * 읽은 순간부터 응답을 쓰기 직전까지의 ns. RDMA 프레임의 residence 와 같은 값이다. 헤더 크기가
+ * RAFT_TIMING 에 따라 다르므로 모든 바이너리를 같은 설정으로 빌드해야 한다.
  *
  * Go의 io.Writer/io.Reader 인터페이스는 fd 기반 read/write로 대응.
  * 이 레이어는 protobuf와 독립적이다 -- body 바이트를 그대로 옮기기만
@@ -100,11 +111,15 @@ public:
     explicit WireClientCodec(int fd);
 
     void write_request(const std::string &service_method, uint64_t seq, const std::vector<uint8_t> &body);
+    /* body 를 포인터+길이로 (invoke_fill 이 채운 버퍼를 vector 로 옮기지 않게) */
+    void write_request(const std::string &service_method, uint64_t seq,
+                       const uint8_t *body, size_t body_len);
 
     struct ResponseHeader {
         uint64_t seq;
         std::string service_method;
         std::string error;
+        int64_t residence_ns = 0;   /* 서버 체류 시간. RAFT_TIMING=0 이면 0 */
     };
     ResponseHeader read_response_header();
 
@@ -143,7 +158,9 @@ public:
 
     std::vector<uint8_t> read_request_body();
 
-    void write_response(uint64_t seq, const std::string &error, const std::vector<uint8_t> &body);
+    /* residence_ns: 응답 헤더에 실을 서버 체류 시간 (RAFT_TIMING=0 이면 무시) */
+    void write_response(uint64_t seq, const std::string &error, const std::vector<uint8_t> &body,
+                        int64_t residence_ns = 0);
 
     /* 테스트용: 요청을 읽는 리더 */
     const WireReader &reader() const { return rd_; }
@@ -174,10 +191,10 @@ struct WireRequestFrame {
  * method 길이가 0 이면 예외 (WireServerCodec::read_request_header 와 같은 검사). */
 size_t wire_parse_request(const uint8_t *p, size_t n, WireRequestFrame &out);
 
-/* 응답 프레임 [seq 8][err_len 2][err][body_len 4][body] 를 fd 에 쓴다
+/* 응답 프레임 [seq 8][(residence 8)][err_len 2][err][body_len 4][body] 를 fd 에 쓴다
  * (WireServerCodec::write_response 와 같은 바이트). 호출자가 fd 별로 직렬화한다. */
 void wire_write_response(int fd, uint64_t seq, const std::string &error,
-                         const std::vector<uint8_t> &body);
+                         const std::vector<uint8_t> &body, int64_t residence_ns = 0);
 
 } /* namespace nvmeof_raft */
 

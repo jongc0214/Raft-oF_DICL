@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
          * Ae* 는 AENet 분해다 (진단용, residual 뒤에 둬서 기존 열 순서를 안 바꾼다).
          * 리더 직렬화 / call_mu 대기 / 프레임+post / 전송+CQE 감지 / 팔로워 수신 /
          * 팔로워 송신 / 리더 수신 이고, AeResid = AENet - (7항 합) 이 검산이다.
-         * RDMA 전송에서만 채워진다 (TCP 면 7항 0, AeResid = AENet).
+         * RDMA·TCP 둘 다 채워진다. TCP 의 AeWire 에는 양쪽 커널 스택이 들어간다.
          * 정의: core/include/raft_timings.h 의 ApplyTimings ae_*.
          *
          * busy 재시도는 아래에서 continue 로 빠지므로 표본이 안 쌓인다.
@@ -297,6 +297,9 @@ int main(int argc, char **argv) {
             "ReplNet", "StorageIO", "QuorumWait",
             "SRead", "SWrite", "SSync", "residual",
             "AeLSer", "AeLLock", "AeLEnc", "AeWire", "AeFRx", "AeFTx", "AeLRx", "AeResid",
+            /* [DIAG split] LConv + LSer + LCopy + LPost = AeLSer + AeLEnc,
+             * RCopy + RDes + RConv = AeFRx. C1/L1 split 과 같은 공식 (거기서는 pcopy 가 0) */
+            "LConv", "LSer", "LCopy", "LPost", "RCopy", "RDes", "RConv",
         };
         constexpr size_t kNTimedTerms = sizeof(kTimedTerms) / sizeof(kTimedTerms[0]);
         std::vector<int64_t> timed[kNTimedTerms];
@@ -346,6 +349,15 @@ int main(int argc, char **argv) {
                                           rsp.ae_l_enc_nanos() + rsp.ae_wire_nanos() +
                                           rsp.ae_f_rx_nanos() + rsp.ae_f_tx_nanos() +
                                           rsp.ae_l_rx_nanos()),
+                    rsp.ae_l_conv_nanos(),
+                    rsp.ae_l_ser_nanos() - rsp.ae_l_conv_nanos() + rsp.ae_l_fill_nanos(),
+                    rsp.ae_l_copy_nanos() + rsp.ae_l_pcopy_nanos(),
+                    rsp.ae_l_enc_nanos() - rsp.ae_l_copy_nanos() - rsp.ae_l_fill_nanos() -
+                        rsp.ae_l_pcopy_nanos(),
+                    rsp.ae_f_copy_nanos() + rsp.ae_f_pcopy_nanos(),
+                    rsp.ae_f_des_nanos(),
+                    rsp.ae_f_rx_nanos() - rsp.ae_f_copy_nanos() - rsp.ae_f_des_nanos() -
+                        rsp.ae_f_pcopy_nanos(),
                 };
                 for (size_t k = 0; k < kNTimedTerms; k++) {
                     timed[k].push_back(vals[k]);

@@ -92,6 +92,13 @@ bool dispatch_client_method(const std::string &method,
         rsp.ae_f_rx_ns = t.ae_f_rx_ns;
         rsp.ae_f_tx_ns = t.ae_f_tx_ns;
         rsp.ae_l_rx_ns = t.ae_l_rx_ns;
+        rsp.ae_l_conv_ns = t.ae_l_conv_ns;
+        rsp.ae_l_copy_ns = t.ae_l_copy_ns;
+        rsp.ae_l_fill_ns = t.ae_l_fill_ns;
+        rsp.ae_l_pcopy_ns = t.ae_l_pcopy_ns;
+        rsp.ae_f_copy_ns = t.ae_f_copy_ns;
+        rsp.ae_f_des_ns = t.ae_f_des_ns;
+        rsp.ae_f_pcopy_ns = t.ae_f_pcopy_ns;
 
         rpcproto::ClientApplyTimedResponse proto_rsp;
         client_apply_timed_response_to_proto(rsp, &proto_rsp);
@@ -201,19 +208,66 @@ bool dispatch_raft_method(Server *server, const std::string &method,
                                   std::vector<uint8_t> &rsp_body) {
     pin_rpc_thread_once(server);
     if (method == rpc_method::kAppendEntries) {
-        /* body = AppendEntriesRequest proto 전체 (명령 바이트 포함). RDMA 면 body 는 recv_buf 를
-         * 가리키므로 파싱이 recv_buf 에서 바로 읽는다 (L1, 중간 vector 복사 없음). */
+        /* body = [meta_len][메타 proto][명령 바이트] (raft_proto_conv.h, L2). 명령 바이트는
+         * 엔트리별 소유 버퍼(entry_metas[i].command)로 한 번 복사한다 (2026-11-26: recv_buf 를
+         * 가리키는 뷰를 코어에 넘기지 않는다 -- 핸들러 밖까지 보관해도 안전하다).
+         * payload 는 body 를 가리키는 뷰라 이 블록 밖으로 내보내지 않는다. */
         rpcproto::AppendEntriesRequest proto_req;
-        proto_req.ParseFromArray(body.data(), static_cast<int>(body.size()));
         AppendEntriesRequest req;
+        const uint8_t *payload = nullptr;
+        size_t payload_len = 0;
+        append_entries_body_parse(body.data(), body.size(), &proto_req, &payload, &payload_len);
+#if RAFT_TIMING
+        const int64_t t_parsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();   /* [DIAG split] a2 */
+#endif
         append_entries_request_from_proto(proto_req, req);
+#if RAFT_TIMING
+        const int64_t t_conv = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();   /* [DIAG split] a3 */
+#endif
+        if (req.inline_entries) {
+            /* 엔트리마다 [누적 위치 + cmd_len] 이 payload 안인지 보고 복사한다. 합이 다르면 거절 */
+            size_t off = 0;
+            for (auto &m : req.entry_metas) {
+                const size_t n = static_cast<size_t>(m.cmd_len);
+                if (n > payload_len - off) {
+                    throw std::runtime_error("AppendEntries: cmd_len exceeds payload");
+                }
+                m.command.assign(payload + off, payload + off + n);
+                off += n;
+            }
+            if (off != payload_len) {
+                throw std::runtime_error("AppendEntries: payload " + std::to_string(payload_len) +
+                                         " bytes != sum of cmd_len " + std::to_string(off));
+            }
+        }
+#if RAFT_TIMING
+        const int64_t t_pcopied = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();   /* [DIAG split] a4 */
+#endif
 
         AppendEntriesResponse rsp;
-        /* AENet 분해의 F_rx: RECV 완료를 꺼낸 순간 -> 핸들러 직전 (RDMA 서버 스레드만, TCP 는 0) */
+        /* AENet 분해의 F_rx: 요청 수신 완료 -> 핸들러 직전. RDMA 는 RECV 완료를 꺼낸 순간,
+         * TCP 는 요청 body 를 다 읽은 순간이 기준이다 (한 스레드는 둘 중 하나만 채운다). */
 #if RAFT_TIMING
-        if (const int64_t recv_ns = rdma_serve_recv_ns(); recv_ns != 0) {
+        int64_t recv_ns = rdma_serve_recv_ns();
+        if (recv_ns == 0) {
+            recv_ns = tcp_serve_recv_ns();
+        }
+        if (recv_ns != 0) {
             rsp.ae_split.f_rx_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count() - recv_ns;
+            /* [DIAG split] a -> a1(프레임 해석 끝) -> a2(메타 parse 끝) -> a3(from_proto 끝)
+             * -> a4(payload 복사 끝) -> b. TCP 는 a 가 이미 body 를 다 읽은 뒤라 a1 = a.
+             * RDMA 에서 a1 을 모르면(승격 첫 요청) 하위 구간을 0 으로 둔다 */
+            const int64_t dec_ns =
+                (rdma_serve_recv_ns() != 0) ? rdma_serve_decoded_ns() : recv_ns;
+            if (dec_ns >= recv_ns) {
+                rsp.ae_split.f_copy_ns = dec_ns - recv_ns;
+                rsp.ae_split.f_des_ns = t_parsed - dec_ns;
+                rsp.ae_split.f_pcopy_ns = t_pcopied - t_conv;
+            }
         }
 #endif
         server->handle_append_entries_request(req, rsp);
@@ -307,6 +361,13 @@ static AsyncDispatchResult dispatch_client_async(Server *server, const std::stri
                 rsp.ae_f_rx_ns = t.ae_f_rx_ns;
                 rsp.ae_f_tx_ns = t.ae_f_tx_ns;
                 rsp.ae_l_rx_ns = t.ae_l_rx_ns;
+                rsp.ae_l_conv_ns = t.ae_l_conv_ns;
+                rsp.ae_l_copy_ns = t.ae_l_copy_ns;
+                rsp.ae_l_fill_ns = t.ae_l_fill_ns;
+                rsp.ae_l_pcopy_ns = t.ae_l_pcopy_ns;
+                rsp.ae_f_copy_ns = t.ae_f_copy_ns;
+                rsp.ae_f_des_ns = t.ae_f_des_ns;
+                rsp.ae_f_pcopy_ns = t.ae_f_pcopy_ns;
                 rpcproto::ClientApplyTimedResponse proto_rsp;
                 client_apply_timed_response_to_proto(rsp, &proto_rsp);
                 std::vector<uint8_t> out(static_cast<size_t>(proto_rsp.ByteSizeLong()));

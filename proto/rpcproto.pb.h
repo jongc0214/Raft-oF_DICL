@@ -1263,6 +1263,9 @@ class AppendEntriesResponse final :
     kStorageWriteNanosFieldNumber = 17,
     kStorageSyncNanosFieldNumber = 18,
     kFRxNanosFieldNumber = 19,
+    kFCopyNanosFieldNumber = 20,
+    kFDesNanosFieldNumber = 21,
+    kFPcopyNanosFieldNumber = 22,
     kSuccessFieldNumber = 2,
   };
   // repeated .rpcproto.RingExtent extent_map = 14;
@@ -1396,6 +1399,33 @@ class AppendEntriesResponse final :
   void _internal_set_f_rx_nanos(int64_t value);
   public:
 
+  // int64 f_copy_nanos = 20;
+  void clear_f_copy_nanos();
+  int64_t f_copy_nanos() const;
+  void set_f_copy_nanos(int64_t value);
+  private:
+  int64_t _internal_f_copy_nanos() const;
+  void _internal_set_f_copy_nanos(int64_t value);
+  public:
+
+  // int64 f_des_nanos = 21;
+  void clear_f_des_nanos();
+  int64_t f_des_nanos() const;
+  void set_f_des_nanos(int64_t value);
+  private:
+  int64_t _internal_f_des_nanos() const;
+  void _internal_set_f_des_nanos(int64_t value);
+  public:
+
+  // int64 f_pcopy_nanos = 22;
+  void clear_f_pcopy_nanos();
+  int64_t f_pcopy_nanos() const;
+  void set_f_pcopy_nanos(int64_t value);
+  private:
+  int64_t _internal_f_pcopy_nanos() const;
+  void _internal_set_f_pcopy_nanos(int64_t value);
+  public:
+
   // bool success = 2;
   void clear_success();
   bool success() const;
@@ -1426,6 +1456,9 @@ class AppendEntriesResponse final :
     int64_t storage_write_nanos_;
     int64_t storage_sync_nanos_;
     int64_t f_rx_nanos_;
+    int64_t f_copy_nanos_;
+    int64_t f_des_nanos_;
+    int64_t f_pcopy_nanos_;
     bool success_;
     mutable ::PROTOBUF_NAMESPACE_ID::internal::CachedSize _cached_size_;
   };
@@ -2530,6 +2563,13 @@ class ClientApplyTimedResponse final :
     kAeFRxNanosFieldNumber = 26,
     kAeFTxNanosFieldNumber = 27,
     kAeLRxNanosFieldNumber = 28,
+    kAeLConvNanosFieldNumber = 29,
+    kAeLCopyNanosFieldNumber = 30,
+    kAeFCopyNanosFieldNumber = 31,
+    kAeFDesNanosFieldNumber = 32,
+    kAeLFillNanosFieldNumber = 33,
+    kAeLPcopyNanosFieldNumber = 34,
+    kAeFPcopyNanosFieldNumber = 35,
   };
   // string err = 1;
   void clear_err();
@@ -2725,6 +2765,69 @@ class ClientApplyTimedResponse final :
   void _internal_set_ae_l_rx_nanos(int64_t value);
   public:
 
+  // int64 ae_l_conv_nanos = 29;
+  void clear_ae_l_conv_nanos();
+  int64_t ae_l_conv_nanos() const;
+  void set_ae_l_conv_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_l_conv_nanos() const;
+  void _internal_set_ae_l_conv_nanos(int64_t value);
+  public:
+
+  // int64 ae_l_copy_nanos = 30;
+  void clear_ae_l_copy_nanos();
+  int64_t ae_l_copy_nanos() const;
+  void set_ae_l_copy_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_l_copy_nanos() const;
+  void _internal_set_ae_l_copy_nanos(int64_t value);
+  public:
+
+  // int64 ae_f_copy_nanos = 31;
+  void clear_ae_f_copy_nanos();
+  int64_t ae_f_copy_nanos() const;
+  void set_ae_f_copy_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_f_copy_nanos() const;
+  void _internal_set_ae_f_copy_nanos(int64_t value);
+  public:
+
+  // int64 ae_f_des_nanos = 32;
+  void clear_ae_f_des_nanos();
+  int64_t ae_f_des_nanos() const;
+  void set_ae_f_des_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_f_des_nanos() const;
+  void _internal_set_ae_f_des_nanos(int64_t value);
+  public:
+
+  // int64 ae_l_fill_nanos = 33;
+  void clear_ae_l_fill_nanos();
+  int64_t ae_l_fill_nanos() const;
+  void set_ae_l_fill_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_l_fill_nanos() const;
+  void _internal_set_ae_l_fill_nanos(int64_t value);
+  public:
+
+  // int64 ae_l_pcopy_nanos = 34;
+  void clear_ae_l_pcopy_nanos();
+  int64_t ae_l_pcopy_nanos() const;
+  void set_ae_l_pcopy_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_l_pcopy_nanos() const;
+  void _internal_set_ae_l_pcopy_nanos(int64_t value);
+  public:
+
+  // int64 ae_f_pcopy_nanos = 35;
+  void clear_ae_f_pcopy_nanos();
+  int64_t ae_f_pcopy_nanos() const;
+  void set_ae_f_pcopy_nanos(int64_t value);
+  private:
+  int64_t _internal_ae_f_pcopy_nanos() const;
+  void _internal_set_ae_f_pcopy_nanos(int64_t value);
+  public:
+
   // @@protoc_insertion_point(class_scope:rpcproto.ClientApplyTimedResponse)
  private:
   class _Internal;
@@ -2754,6 +2857,13 @@ class ClientApplyTimedResponse final :
     int64_t ae_f_rx_nanos_;
     int64_t ae_f_tx_nanos_;
     int64_t ae_l_rx_nanos_;
+    int64_t ae_l_conv_nanos_;
+    int64_t ae_l_copy_nanos_;
+    int64_t ae_f_copy_nanos_;
+    int64_t ae_f_des_nanos_;
+    int64_t ae_l_fill_nanos_;
+    int64_t ae_l_pcopy_nanos_;
+    int64_t ae_f_pcopy_nanos_;
     mutable ::PROTOBUF_NAMESPACE_ID::internal::CachedSize _cached_size_;
   };
   union { Impl_ _impl_; };
@@ -4924,6 +5034,66 @@ inline void AppendEntriesResponse::set_f_rx_nanos(int64_t value) {
   // @@protoc_insertion_point(field_set:rpcproto.AppendEntriesResponse.f_rx_nanos)
 }
 
+// int64 f_copy_nanos = 20;
+inline void AppendEntriesResponse::clear_f_copy_nanos() {
+  _impl_.f_copy_nanos_ = int64_t{0};
+}
+inline int64_t AppendEntriesResponse::_internal_f_copy_nanos() const {
+  return _impl_.f_copy_nanos_;
+}
+inline int64_t AppendEntriesResponse::f_copy_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.AppendEntriesResponse.f_copy_nanos)
+  return _internal_f_copy_nanos();
+}
+inline void AppendEntriesResponse::_internal_set_f_copy_nanos(int64_t value) {
+  
+  _impl_.f_copy_nanos_ = value;
+}
+inline void AppendEntriesResponse::set_f_copy_nanos(int64_t value) {
+  _internal_set_f_copy_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.AppendEntriesResponse.f_copy_nanos)
+}
+
+// int64 f_des_nanos = 21;
+inline void AppendEntriesResponse::clear_f_des_nanos() {
+  _impl_.f_des_nanos_ = int64_t{0};
+}
+inline int64_t AppendEntriesResponse::_internal_f_des_nanos() const {
+  return _impl_.f_des_nanos_;
+}
+inline int64_t AppendEntriesResponse::f_des_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.AppendEntriesResponse.f_des_nanos)
+  return _internal_f_des_nanos();
+}
+inline void AppendEntriesResponse::_internal_set_f_des_nanos(int64_t value) {
+  
+  _impl_.f_des_nanos_ = value;
+}
+inline void AppendEntriesResponse::set_f_des_nanos(int64_t value) {
+  _internal_set_f_des_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.AppendEntriesResponse.f_des_nanos)
+}
+
+// int64 f_pcopy_nanos = 22;
+inline void AppendEntriesResponse::clear_f_pcopy_nanos() {
+  _impl_.f_pcopy_nanos_ = int64_t{0};
+}
+inline int64_t AppendEntriesResponse::_internal_f_pcopy_nanos() const {
+  return _impl_.f_pcopy_nanos_;
+}
+inline int64_t AppendEntriesResponse::f_pcopy_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.AppendEntriesResponse.f_pcopy_nanos)
+  return _internal_f_pcopy_nanos();
+}
+inline void AppendEntriesResponse::_internal_set_f_pcopy_nanos(int64_t value) {
+  
+  _impl_.f_pcopy_nanos_ = value;
+}
+inline void AppendEntriesResponse::set_f_pcopy_nanos(int64_t value) {
+  _internal_set_f_pcopy_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.AppendEntriesResponse.f_pcopy_nanos)
+}
+
 // -------------------------------------------------------------------
 
 // WritePBABatchRequest
@@ -5987,6 +6157,146 @@ inline void ClientApplyTimedResponse::_internal_set_ae_l_rx_nanos(int64_t value)
 inline void ClientApplyTimedResponse::set_ae_l_rx_nanos(int64_t value) {
   _internal_set_ae_l_rx_nanos(value);
   // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_l_rx_nanos)
+}
+
+// int64 ae_l_conv_nanos = 29;
+inline void ClientApplyTimedResponse::clear_ae_l_conv_nanos() {
+  _impl_.ae_l_conv_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_l_conv_nanos() const {
+  return _impl_.ae_l_conv_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_l_conv_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_l_conv_nanos)
+  return _internal_ae_l_conv_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_l_conv_nanos(int64_t value) {
+  
+  _impl_.ae_l_conv_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_l_conv_nanos(int64_t value) {
+  _internal_set_ae_l_conv_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_l_conv_nanos)
+}
+
+// int64 ae_l_copy_nanos = 30;
+inline void ClientApplyTimedResponse::clear_ae_l_copy_nanos() {
+  _impl_.ae_l_copy_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_l_copy_nanos() const {
+  return _impl_.ae_l_copy_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_l_copy_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_l_copy_nanos)
+  return _internal_ae_l_copy_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_l_copy_nanos(int64_t value) {
+  
+  _impl_.ae_l_copy_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_l_copy_nanos(int64_t value) {
+  _internal_set_ae_l_copy_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_l_copy_nanos)
+}
+
+// int64 ae_f_copy_nanos = 31;
+inline void ClientApplyTimedResponse::clear_ae_f_copy_nanos() {
+  _impl_.ae_f_copy_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_f_copy_nanos() const {
+  return _impl_.ae_f_copy_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_f_copy_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_f_copy_nanos)
+  return _internal_ae_f_copy_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_f_copy_nanos(int64_t value) {
+  
+  _impl_.ae_f_copy_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_f_copy_nanos(int64_t value) {
+  _internal_set_ae_f_copy_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_f_copy_nanos)
+}
+
+// int64 ae_f_des_nanos = 32;
+inline void ClientApplyTimedResponse::clear_ae_f_des_nanos() {
+  _impl_.ae_f_des_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_f_des_nanos() const {
+  return _impl_.ae_f_des_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_f_des_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_f_des_nanos)
+  return _internal_ae_f_des_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_f_des_nanos(int64_t value) {
+  
+  _impl_.ae_f_des_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_f_des_nanos(int64_t value) {
+  _internal_set_ae_f_des_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_f_des_nanos)
+}
+
+// int64 ae_l_fill_nanos = 33;
+inline void ClientApplyTimedResponse::clear_ae_l_fill_nanos() {
+  _impl_.ae_l_fill_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_l_fill_nanos() const {
+  return _impl_.ae_l_fill_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_l_fill_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_l_fill_nanos)
+  return _internal_ae_l_fill_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_l_fill_nanos(int64_t value) {
+  
+  _impl_.ae_l_fill_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_l_fill_nanos(int64_t value) {
+  _internal_set_ae_l_fill_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_l_fill_nanos)
+}
+
+// int64 ae_l_pcopy_nanos = 34;
+inline void ClientApplyTimedResponse::clear_ae_l_pcopy_nanos() {
+  _impl_.ae_l_pcopy_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_l_pcopy_nanos() const {
+  return _impl_.ae_l_pcopy_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_l_pcopy_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_l_pcopy_nanos)
+  return _internal_ae_l_pcopy_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_l_pcopy_nanos(int64_t value) {
+  
+  _impl_.ae_l_pcopy_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_l_pcopy_nanos(int64_t value) {
+  _internal_set_ae_l_pcopy_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_l_pcopy_nanos)
+}
+
+// int64 ae_f_pcopy_nanos = 35;
+inline void ClientApplyTimedResponse::clear_ae_f_pcopy_nanos() {
+  _impl_.ae_f_pcopy_nanos_ = int64_t{0};
+}
+inline int64_t ClientApplyTimedResponse::_internal_ae_f_pcopy_nanos() const {
+  return _impl_.ae_f_pcopy_nanos_;
+}
+inline int64_t ClientApplyTimedResponse::ae_f_pcopy_nanos() const {
+  // @@protoc_insertion_point(field_get:rpcproto.ClientApplyTimedResponse.ae_f_pcopy_nanos)
+  return _internal_ae_f_pcopy_nanos();
+}
+inline void ClientApplyTimedResponse::_internal_set_ae_f_pcopy_nanos(int64_t value) {
+  
+  _impl_.ae_f_pcopy_nanos_ = value;
+}
+inline void ClientApplyTimedResponse::set_ae_f_pcopy_nanos(int64_t value) {
+  _internal_set_ae_f_pcopy_nanos(value);
+  // @@protoc_insertion_point(field_set:rpcproto.ClientApplyTimedResponse.ae_f_pcopy_nanos)
 }
 
 // -------------------------------------------------------------------

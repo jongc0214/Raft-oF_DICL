@@ -193,6 +193,11 @@ WireClientCodec::WireClientCodec(int fd)
 
 void WireClientCodec::write_request(const std::string &service_method, uint64_t seq,
                                     const std::vector<uint8_t> &body) {
+    write_request(service_method, seq, body.data(), body.size());
+}
+
+void WireClientCodec::write_request(const std::string &service_method, uint64_t seq,
+                                    const uint8_t *body, size_t body_size) {
     if (service_method.size() > 0xFFFF) {
         throw std::runtime_error("wire: method name too long");
     }
@@ -209,19 +214,24 @@ void WireClientCodec::write_request(const std::string &service_method, uint64_t 
     put_bytes(wbuf_, service_method.data(), service_method.size());
     uint64_t seq_be = wire_htobe64(seq);
     put_bytes(wbuf_, &seq_be, 8);
-    uint32_t body_len_be = htonl(static_cast<uint32_t>(body.size()));
+    uint32_t body_len_be = htonl(static_cast<uint32_t>(body_size));
     put_bytes(wbuf_, &body_len_be, 4);
 
     struct iovec iov[2];
     iov[0].iov_base = wbuf_.data();
     iov[0].iov_len = wbuf_.size();
-    iov[1].iov_base = const_cast<uint8_t *>(body.data());
-    iov[1].iov_len = body.size();
+    iov[1].iov_base = const_cast<uint8_t *>(body);
+    iov[1].iov_len = body_size;
     wire_writev_all(fd_, iov, 2);
 }
 
 WireClientCodec::ResponseHeader WireClientCodec::read_response_header() {
     uint64_t seq = read_be64(rd_);
+#if RAFT_TIMING
+    const int64_t residence_ns = static_cast<int64_t>(read_be64(rd_));
+#else
+    const int64_t residence_ns = 0;
+#endif
     uint16_t err_len = read_be16(rd_);
 
     std::string err_buf;
@@ -244,7 +254,7 @@ WireClientCodec::ResponseHeader WireClientCodec::read_response_header() {
         pending_method_ = method;
     }
 
-    return {seq, method, err_buf};
+    return {seq, method, err_buf, residence_ns};
 }
 
 std::vector<uint8_t> WireClientCodec::read_response_body() {
@@ -310,16 +320,22 @@ std::vector<uint8_t> WireServerCodec::read_request_body() {
 }
 
 void WireServerCodec::write_response(uint64_t seq, const std::string &error,
-                                     const std::vector<uint8_t> &body) {
+                                     const std::vector<uint8_t> &body, int64_t residence_ns) {
     if (error.size() > 0xFFFF) {
         throw std::runtime_error("wire: error string too long");
     }
     std::lock_guard<std::mutex> lk(write_mu_);
 
-    /* [seq 8][err_len 2][err][body_len 4] -- preamble 만 멤버 버퍼에, body 는 그대로 */
+    /* [seq 8][(residence 8)][err_len 2][err][body_len 4] -- preamble 만 멤버 버퍼에, body 는 그대로 */
     wbuf_.clear();
     uint64_t seq_be = wire_htobe64(seq);
     put_bytes(wbuf_, &seq_be, 8);
+#if RAFT_TIMING
+    uint64_t res_be = wire_htobe64(static_cast<uint64_t>(residence_ns));
+    put_bytes(wbuf_, &res_be, 8);
+#else
+    (void)residence_ns;
+#endif
     uint16_t err_len_be = htons(static_cast<uint16_t>(error.size()));
     put_bytes(wbuf_, &err_len_be, 2);
     put_bytes(wbuf_, error.data(), error.size());
@@ -367,14 +383,20 @@ size_t wire_parse_request(const uint8_t *p, size_t n, WireRequestFrame &out) {
 }
 
 void wire_write_response(int fd, uint64_t seq, const std::string &error,
-                         const std::vector<uint8_t> &body) {
+                         const std::vector<uint8_t> &body, int64_t residence_ns) {
     if (error.size() > 0xFFFF) {
         throw std::runtime_error("wire: error string too long");
     }
     std::vector<uint8_t> pre;
-    pre.reserve(14 + error.size());
+    pre.reserve(22 + error.size());
     uint64_t seq_be = wire_htobe64(seq);
     put_bytes(pre, &seq_be, 8);
+#if RAFT_TIMING
+    uint64_t res_be = wire_htobe64(static_cast<uint64_t>(residence_ns));
+    put_bytes(pre, &res_be, 8);
+#else
+    (void)residence_ns;
+#endif
     uint16_t err_len_be = htons(static_cast<uint16_t>(error.size()));
     put_bytes(pre, &err_len_be, 2);
     put_bytes(pre, error.data(), error.size());

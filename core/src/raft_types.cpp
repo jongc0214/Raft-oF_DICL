@@ -212,6 +212,13 @@ void derive_apply_timings(const ApplyWalls &w, ReplSink *sink,
         t.ae_f_rx_ns = as.f_rx_ns;
         t.ae_f_tx_ns = timings_clamp0(as.f_res_ns - sample.r2_ns - as.f_rx_ns);
         t.ae_l_rx_ns = as.l_rx_ns;
+        t.ae_l_conv_ns = as.l_conv_ns;   /* [DIAG split] */
+        t.ae_l_copy_ns = as.l_copy_ns;
+        t.ae_l_fill_ns = as.l_fill_ns;
+        t.ae_l_pcopy_ns = as.l_pcopy_ns;
+        t.ae_f_copy_ns = as.f_copy_ns;
+        t.ae_f_des_ns = as.f_des_ns;
+        t.ae_f_pcopy_ns = as.f_pcopy_ns;
     }
  
     /*

@@ -1,5 +1,6 @@
 #include "raft_rpc_listener.h"
 
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -42,6 +43,30 @@ void consume_http_connect_request(int fd) {
     }
 }
 
+namespace {
+
+/* AENet 분해용 (raft_rpc_listener.h 의 tcp_serve_recv_ns). RAFT_TIMING=0 이면 0 으로 남는다. */
+thread_local int64_t t_tcp_serve_recv_ns = 0;
+
+/* 지금 시각 (steady_clock epoch ns). RAFT_TIMING=0 이면 0 -- 아래 residence 도 0 이 된다. */
+int64_t tcp_serve_now_ns() {
+#if RAFT_TIMING
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+#else
+    return 0;
+#endif
+}
+
+/* 응답에 실을 체류 시간: 요청 body 를 다 읽은 순간 -> 지금 (응답 쓰기 직전). 모르면 0 */
+int64_t tcp_residence_ns(int64_t recv_ns) {
+    return recv_ns != 0 ? tcp_serve_now_ns() - recv_ns : 0;
+}
+
+}  /* anonymous namespace */
+
+int64_t tcp_serve_recv_ns() { return t_tcp_serve_recv_ns; }
+
 /* 연결 하나의 요청 루프 (핸드셰이크 뒤). 반환 시 fd 를 닫는다.
  * serve_rpc_connection 과, TCP 폴러가 전용 스레드로 넘긴 연결이 같이 쓴다. */
 static void serve_rpc_frames(int fd, const char *tag, const RpcMethodDispatcher &dispatch,
@@ -55,6 +80,8 @@ static void serve_rpc_frames(int fd, const char *tag, const RpcMethodDispatcher 
         } catch (const std::exception &) {
             break;   /* 커넥션 종료 (정상 종료와 구분하지 않는다 -- 원본 동작) */
         }
+        /* 요청 전체가 메모리에 들어온 순간 (RDMA 의 RECV 완료에 해당) */
+        t_tcp_serve_recv_ns = tcp_serve_now_ns();
 
         std::vector<uint8_t> rsp_body;
         std::string error;
@@ -75,7 +102,7 @@ static void serve_rpc_frames(int fd, const char *tag, const RpcMethodDispatcher 
         }
 
         try {
-            codec.write_response(hdr.seq, error, rsp_body);
+            codec.write_response(hdr.seq, error, rsp_body, tcp_residence_ns(t_tcp_serve_recv_ns));
         } catch (const std::exception &e) {
             std::cerr << "[rpc-error] " << tag << " write_response for "
                       << hdr.service_method << " failed: " << e.what() << std::endl;
@@ -182,8 +209,8 @@ void close_polled_conn(PolledTcpConn &c) {
 }
 
 RpcReply make_tcp_polled_reply(const std::shared_ptr<PolledTcpConn> &c, uint64_t seq,
-                               const char *tag, const std::string &method) {
-    return [c, seq, tag, method](const std::string &err, const std::vector<uint8_t> &rsp_body) {
+                               const char *tag, const std::string &method, int64_t recv_ns) {
+    return [c, seq, tag, method, recv_ns](const std::string &err, const std::vector<uint8_t> &rsp_body) {
         if (!err.empty()) {
             std::cerr << "[rpc-error] " << tag << " " << method << ": " << err << std::endl;
         }
@@ -192,7 +219,7 @@ RpcReply make_tcp_polled_reply(const std::shared_ptr<PolledTcpConn> &c, uint64_t
             return;   /* 끊긴 연결: 버린다 */
         }
         try {
-            wire_write_response(c->fd, seq, err, rsp_body);
+            wire_write_response(c->fd, seq, err, rsp_body, tcp_residence_ns(recv_ns));
         } catch (const std::exception &e) {
             std::cerr << "[rpc-error] " << tag << " write_response for " << method
                       << " failed: " << e.what() << std::endl;
@@ -349,8 +376,9 @@ void run_rpc_listener_polled(int port, const char *tag,
                     break;   /* 덜 왔다 */
                 }
                 c->in_head += used;
+                const int64_t recv_ns = tcp_serve_now_ns();   /* 요청 프레임이 다 모인 순간 */
 
-                RpcReply reply = make_tcp_polled_reply(c, f.seq, tag, f.method);
+                RpcReply reply = make_tcp_polled_reply(c, f.seq, tag, f.method, recv_ns);
                 AsyncDispatchResult res = AsyncDispatchResult::Handled;
                 try {
                     res = async_dispatch(f.method, f.body, reply);
@@ -364,8 +392,9 @@ void run_rpc_listener_polled(int port, const char *tag,
                     conns.erase(c.get());
                     const int fd = c->fd;
                     /* sync_dispatch 는 값으로: 승격 스레드는 종료 때 떼어 두므로 이 함수보다 오래 산다 */
-                    promoted.emplace_back([fd, tag, sync_dispatch, f, leftover]() {
+                    promoted.emplace_back([fd, tag, sync_dispatch, f, leftover, recv_ns]() {
                         WireServerCodec codec(fd, leftover);
+                        t_tcp_serve_recv_ns = recv_ns;   /* 승격된 첫 요청도 F_rx 를 잴 수 있게 */
                         std::string err;
                         std::vector<uint8_t> rsp_body;
                         try {
@@ -379,7 +408,7 @@ void run_rpc_listener_polled(int port, const char *tag,
                             std::cerr << "[rpc-error] " << tag << " " << f.method << ": " << err << std::endl;
                         }
                         try {
-                            codec.write_response(f.seq, err, rsp_body);
+                            codec.write_response(f.seq, err, rsp_body, tcp_residence_ns(recv_ns));
                         } catch (const std::exception &e) {
                             std::cerr << "[rpc-error] " << tag << " write_response for "
                                       << f.method << " failed: " << e.what() << std::endl;

@@ -12,6 +12,7 @@
 #include "raft_proto_conv.h"
 #include "raft_rpc_methods.h"
 #include "raft_rdma_transport.h"   /* rdma_last_call_stamps (AENet 분해) */
+#include "raft_tcp_transport.h"    /* tcp_last_call_stamps (AENet 분해) */
 #include "raft_basics.h"           /* RAFT_TIMING 기본값 */
 
 #include <chrono>
@@ -137,11 +138,17 @@ bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest
 #if RAFT_TIMING
     const int64_t t_a = split_now_ns();   /* AENet 분해의 A (core 의 t_rep 직후) */
 #endif
-    /* body = AppendEntriesRequest proto 전체 (명령 바이트 포함). 직렬화는 전송 버퍼에 직접
-     * 한다 (L1: RDMA 는 등록된 send_buf 에, TCP 는 임시 vector 에). 여기서는 크기만 잰다. */
+    /* body = [meta_len][메타 proto][명령 바이트] (raft_proto_conv.h 의 AE body 형식, L2).
+     * 명령 바이트는 proto 에 넣지 않고, 직렬화와 함께 전송 버퍼에 한 번에 쓴다 (L1:
+     * RDMA 는 등록된 send_buf 에 직접, TCP 는 임시 vector 에). */
     rpcproto::AppendEntriesRequest proto_req;
-    append_entries_request_to_proto(req, &proto_req);
-    const size_t body_len = static_cast<size_t>(proto_req.ByteSizeLong());
+    append_entries_request_to_proto(req, &proto_req, /*with_commands=*/false);
+#if RAFT_TIMING
+    const int64_t t_a1 = split_now_ns();   /* [DIAG split] to_proto 끝 */
+    int64_t t_meta = 0;                    /* [DIAG split] fill 안에서 메타 직렬화가 끝난 순간 */
+#endif
+    const size_t meta_len = static_cast<size_t>(proto_req.ByteSizeLong());
+    const size_t body_len = kAeBodyHdrBytes + meta_len + append_entries_payload_bytes(req);
 
     std::vector<uint8_t> rsp_body;
 #if RAFT_TIMING
@@ -151,7 +158,11 @@ bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest
         peer_index, rpc_method::kAppendEntries,
         [&](RpcConn &c) {
             return c.invoke_fill(rpc_method::kAppendEntries, body_len, [&](uint8_t *dst) {
-                proto_req.SerializeWithCachedSizesToArray(dst);
+                uint8_t *payload = append_entries_body_write_meta(dst, proto_req, meta_len);
+#if RAFT_TIMING
+                t_meta = split_now_ns();
+#endif
+                append_entries_body_write_payload(payload, req);
             });
         },
         &rsp_body);
@@ -167,11 +178,12 @@ bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest
     }
     append_entries_response_from_proto(proto_rsp, rsp);
 
-    /* AENet 분해 (core/include/raft_timings.h 의 AeNetSplit). rdma_invoke 가 이 스레드에 남긴
-     * 시각이 이번 호출의 것일 때만 (locked >= B) 채운다 -- TCP 전송이면 그대로 0 이다.
+    /* AENet 분해 (core/include/raft_timings.h 의 AeNetSplit). 전송(RDMA/TCP)이 이 스레드에 남긴
+     * 시각 중 이번 호출의 것(locked >= B)을 쓴다 -- 한 호출은 한 전송만 탄다.
      * f_rx_ns 는 팔로워가 채워 from_proto 로 이미 들어와 있다. RAFT_TIMING=0 이면 전부 0. */
 #if RAFT_TIMING
-    const RdmaCallStamps &st = rdma_last_call_stamps();
+    const RpcCallStamps &st = (rdma_last_call_stamps().locked_ns >= t_b) ? rdma_last_call_stamps()
+                                                                           : tcp_last_call_stamps();
     if (st.locked_ns >= t_b && st.peer_residence_ns != 0) {
         const int64_t t_f = split_now_ns();
         rsp.ae_split.l_ser_ns = t_b - t_a;
@@ -180,6 +192,12 @@ bool RpcRaftTransport::append_entries(int peer_index, const AppendEntriesRequest
         rsp.ae_split.wire_ns = (st.recv_ns - st.posted_ns) - st.peer_residence_ns;
         rsp.ae_split.l_rx_ns = t_f - st.recv_ns;
         rsp.ae_split.f_res_ns = st.peer_residence_ns;
+        rsp.ae_split.l_conv_ns = t_a1 - t_a;                    /* [DIAG split] */
+        rsp.ae_split.l_copy_ns = st.framed_ns - st.locked_ns;
+        if (t_meta >= st.framed_ns && st.filled_ns >= t_meta) {
+            rsp.ae_split.l_fill_ns = t_meta - st.framed_ns;
+            rsp.ae_split.l_pcopy_ns = st.filled_ns - t_meta;
+        }
     }
 #endif
     return true;

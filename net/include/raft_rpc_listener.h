@@ -65,6 +65,11 @@ private:
     size_t len_;
 };
 
+/* ---- AENet 분해용 (2026-11-24) -------------------------------------------
+ * TCP 서버: 이 스레드가 지금 디스패치 중인 요청의 body 를 다 읽은 시각 (steady_clock epoch ns).
+ * TCP 서버 스레드가 아니거나 RAFT_TIMING=0 이면 0. RDMA 쪽은 rdma_serve_recv_ns. */
+int64_t tcp_serve_recv_ns();
+
 /* ---- 메서드 디스패처 ---------------------------------------------------
  * 요청 body(직렬화된 protobuf)를 받아 응답 body를 채운다.
  * 반환: 처리했으면 true, 등록되지 않은 메서드면 false

@@ -133,7 +133,7 @@ if [[ "$RAFT_TIMING" != "0" && "$RAFT_TIMING" != "1" ]]; then
 fi
 echo "[build.sh] RAFT_TIMING=$RAFT_TIMING (apply-timed breakdown timers $([[ $RAFT_TIMING == 1 ]] && echo on || echo off))"
 
-CXXFLAGS=(-std=$STD -Wall -Wextra -O2 -DRAFT_TIMING=$RAFT_TIMING "${INCLUDES[@]}")
+CXXFLAGS=(-std=$STD -Wall -Wextra -O3 -DRAFT_TIMING=$RAFT_TIMING "${INCLUDES[@]}")
 LDFLAGS=(-lpthread -lrdmacm -libverbs -luring)
 
 # 단일 바이너리 빌드 헬퍼: build_bin <out> <src...>

@@ -84,7 +84,7 @@ using clock_type = std::chrono::steady_clock;
  * 빠지고, apply-timed 는 Total 만 채운다. 타임아웃 같은 비지연 시계와
  * plain apply 의 latency_nanos, apply_timed 의 Total 은 감싸지 않는다.
  * storage/ 는 core/ 를 include 하지 않으므로 같은 기본값이
- * storage/raft_blockcopy_server.cpp 에도 있다 -- 둘을 같이 바꿀 것. */
+ * storage/raft_blockcopy_server.cpp 와 net/include/raft_wire_codec.h 에도 있다 -- 셋을 같이 바꿀 것. */
 #ifndef RAFT_TIMING
 #define RAFT_TIMING 1
 #endif

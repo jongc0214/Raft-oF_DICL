@@ -1,0 +1,26 @@
+ Failed: Unknown rate limit value
+ WARNING: BW peak won't be measured in this run.
+[31mThe input value for hw rate limit is not supported[0m
+			 2.5 Gbps 		
+			 5 Gbps 		
+			 10 Gbps 		
+			 14 Gbps 		
+			 20 Gbps 		
+			 25 Gbps 		
+			 28 Gbps 		
+			 30 Gbps 		
+			 40 Gbps 		
+			 50 Gbps 		
+			 56 Gbps 		
+			 60 Gbps 		
+			 80 Gbps 		
+			 100 Gbps 		
+			 112 Gbps 		
+			 120 Gbps 		
+			 168 Gbps 		
+			 200 Gbps 		
+			 300 Gbps 		
+			 400 Gbps 		
+			 600 Gbps 		
+			 MAX Gbps 		
+---------------------------------------------------------------------------------------

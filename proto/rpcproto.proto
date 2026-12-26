@@ -102,9 +102,14 @@ message AppendEntriesResponse {
   // The storage server's fdatasync(dst) (WritePBABatchResponse.sync_nanos).
   // Normal mode: the follower's own ring fdatasync.
   int64 storage_sync_nanos = 18;
-  // AENet split (diagnostic, 2026-11-24): RECV completion taken -> just before
-  // handle_append_entries on the follower's RDMA server thread. 0 over TCP.
+  // AENet split (diagnostic, 2026-11-24): request received -> just before
+  // handle_append_entries on the follower's server thread (RDMA: RECV completion
+  // taken, TCP: request body fully read).
   int64 f_rx_nanos = 19;
+  // [DIAG split] f_rx 중 프레임 해석 / 메타 ParseFromArray / payload 복사
+  int64 f_copy_nanos = 20;
+  int64 f_des_nanos = 21;
+  int64 f_pcopy_nanos = 22;
 }
 
 // ---- Blockcopy RPCs (rpc_rdma.go WritePBABatchRequest/Response 대응) ----
@@ -183,7 +188,7 @@ message ClientApplyTimedResponse {
   // StorageIO's fdatasync part. Diagnostic only, 0 for pushed batches.
   int64 storage_sync_nanos = 21;
   // AENet split (diagnostic, not part of the identity; see ApplyTimings ae_* in
-  // core/include/raft_timings.h). The 7 sum to ae_net_nanos. 0 over TCP.
+  // core/include/raft_timings.h). The 7 sum to ae_net_nanos. Filled for RDMA and TCP.
   int64 ae_l_ser_nanos = 22;
   int64 ae_l_lock_nanos = 23;
   int64 ae_l_enc_nanos = 24;
@@ -191,6 +196,14 @@ message ClientApplyTimedResponse {
   int64 ae_f_rx_nanos = 26;
   int64 ae_f_tx_nanos = 27;
   int64 ae_l_rx_nanos = 28;
+  // [DIAG split] 하위 구간
+  int64 ae_l_conv_nanos = 29;
+  int64 ae_l_copy_nanos = 30;
+  int64 ae_f_copy_nanos = 31;
+  int64 ae_f_des_nanos = 32;
+  int64 ae_l_fill_nanos = 33;
+  int64 ae_l_pcopy_nanos = 34;
+  int64 ae_f_pcopy_nanos = 35;
 }
 
 message ClientEchoRequest {

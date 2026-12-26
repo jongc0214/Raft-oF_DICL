@@ -53,10 +53,11 @@ constexpr size_t kResidenceOff = 8;
 constexpr size_t kHdrBytes = 8;
 #endif
 
-/* AENet 분해용 시각 (raft_rdma_transport.h 의 RdmaCallStamps 주석).
+/* AENet 분해용 시각 (raft_rdma_transport.h 의 RpcCallStamps 주석).
  * RAFT_TIMING=0 이면 시각을 찍지 않고 헤더에 residence 자리도 없다: 아래 둘은 0 으로 남는다. */
-thread_local RdmaCallStamps t_call_stamps;
+thread_local RpcCallStamps t_call_stamps;
 thread_local int64_t t_serve_recv_ns = 0;
+thread_local int64_t t_serve_decoded_ns = 0;   /* [DIAG split] */
 
 #if RAFT_TIMING
 int64_t stamp_now_ns() {
@@ -547,12 +548,18 @@ std::vector<uint8_t> rdma_invoke_fill(RdmaClientHandle *h, const std::string &me
     }
     std::lock_guard<std::mutex> lk(h->conn.call_mu);
 #if RAFT_TIMING
-    RdmaCallStamps st;
+    RpcCallStamps st;
     st.locked_ns = stamp_now_ns();
 #endif
 
     const size_t body_off = encode_frame_head(&h->conn, method, body_len);
+#if RAFT_TIMING
+    st.framed_ns = stamp_now_ns();   /* [DIAG split] */
+#endif
     fill(h->conn.send_buf + body_off);
+#if RAFT_TIMING
+    st.filled_ns = stamp_now_ns();   /* [DIAG split] */
+#endif
     post_send(&h->conn, body_off + body_len);
 #if RAFT_TIMING
     st.posted_ns = stamp_now_ns();
@@ -624,6 +631,9 @@ void serve_rdma_connection(RdmaConn *c, const char *tag,
             const uint8_t *body = nullptr;
             size_t body_size = 0;
             decode_frame_view(c, wc.byte_len, method, &body, &body_size);
+#if RAFT_TIMING
+            t_serve_decoded_ns = stamp_now_ns();   /* [DIAG split] */
+#endif
 
             std::string err;
             std::vector<uint8_t> rsp_body;
@@ -952,9 +962,10 @@ void run_rdma_listener_polled(const std::string &bind_host, int port, const char
     rdma_destroy_event_channel(ec);
 }
 
-const RdmaCallStamps &rdma_last_call_stamps() { return t_call_stamps; }
+const RpcCallStamps &rdma_last_call_stamps() { return t_call_stamps; }
 
 int64_t rdma_serve_recv_ns() { return t_serve_recv_ns; }
+int64_t rdma_serve_decoded_ns() { return t_serve_decoded_ns; }
 
 bool rdma_devices_available() {
     int num = 0;

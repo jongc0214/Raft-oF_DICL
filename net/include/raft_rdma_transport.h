@@ -2,6 +2,7 @@
 #define RAFT_RDMA_TRANSPORT_H
 
 #include "raft_rpc_listener.h"   /* RpcMethodDispatcher (서버 쪽 계약을 공유한다) */
+#include "raft_rpc_conn.h"       /* RpcCallStamps */
 
 #include <atomic>
 #include <cstdint>
@@ -92,17 +93,13 @@ std::vector<uint8_t> rdma_invoke_fill(RdmaClientHandle *h, const std::string &me
  *   post_send 바로 앞에서 덮어쓴다. 응답 직렬화가 끝난 뒤의 시간까지 들어가므로 protobuf
  *   필드로는 실을 수 없는 값이다.
  * ============================================================ */
-struct RdmaCallStamps {
-    int64_t locked_ns = 0;          /* call_mu 를 잡은 순간 */
-    int64_t posted_ns = 0;          /* 요청 post_send 가 돌아온 순간 */
-    int64_t recv_ns = 0;            /* 응답 RECV 완료를 꺼낸 순간 */
-    int64_t peer_residence_ns = 0;  /* 응답 헤더의 서버 체류 시간 */
-};
-const RdmaCallStamps &rdma_last_call_stamps();
+const RpcCallStamps &rdma_last_call_stamps();
 
 /* 서버: 이 스레드가 지금 디스패치 중인 요청의 RECV 완료를 꺼낸 시각. RDMA 서버 스레드가
  * 아니면 0 (TCP 서버 스레드 포함). dispatch 안에서 읽는다. */
 int64_t rdma_serve_recv_ns();
+/* [DIAG split] 같은 요청의 프레임 해석(decode)이 끝난 시각. 모르면 0 */
+int64_t rdma_serve_decoded_ns();
 
 /* ============================================================
  * 서버. TCP 쪽 run_rpc_listener 와 같은 계약이다:

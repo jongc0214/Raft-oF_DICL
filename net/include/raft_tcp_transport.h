@@ -16,6 +16,10 @@
 #include <unistd.h>
 
 #include "raft_wire_codec.h"
+#include "raft_rpc_conn.h"   /* RpcCallStamps */
+
+#include <functional>
+#include <memory>
 
 namespace nvmeof_raft {
 
@@ -46,6 +50,13 @@ struct RpcClientHandle {
      * (QP 하나에 여러 스레드가 post_send를 섞으면 같은 문제). */
     std::mutex call_mu;
 
+    /* rpc_invoke_fill 의 요청 body 버퍼 (call_mu 아래에서 재사용). RDMA 의 등록된 send_buf 와
+     * 같은 역할 -- 호출마다 새로 잡으면 큰 body(수백 KB~MB)는 매번 새로 매핑된 페이지에
+     * 쓰게 되어 page fault 가 복사보다 비싸다 (2 MiB 에서 1.5 ms vs RDMA 0.2 ms). 가장 큰
+     * 요청만큼 자라고 줄지 않는다. */
+    std::unique_ptr<uint8_t[]> fill_buf;
+    size_t fill_cap = 0;
+
     ~RpcClientHandle();
 };
 
@@ -66,6 +77,15 @@ struct RpcClientHandle {
  * 실패 시 예외. err_prefix는 원격이 보고한 에러 메시지 앞에 붙는다.
  * ============================================================ */
 std::vector<uint8_t> rpc_invoke(RpcClientHandle *h, const std::string &method, const std::vector<uint8_t> &req_body, const char *err_prefix = "remote error: ");
+
+/* rpc_invoke 와 같지만 body 를 fill 이 직접 쓴다 (2026-11-24). call_mu 를 잡은 뒤에 채우므로
+ * 직렬화가 커넥션 대기(AeLLock)로 잘못 잡히지 않고, 0 초기화한 vector 도 거치지 않는다. */
+std::vector<uint8_t> rpc_invoke_fill(RpcClientHandle *h, const std::string &method, size_t body_len,
+                                     const std::function<void(uint8_t *dst)> &fill,
+                                     const char *err_prefix = "remote error: ");
+
+/* AENet 분해용 (raft_rpc_conn.h 의 RpcCallStamps). 이 스레드의 마지막 rpc_invoke(_fill) 값. */
+const RpcCallStamps &tcp_last_call_stamps();
 
 /* tcp_connect / http_connect_handshake 는 tcp_dial_http 하나만 쓰므로
  * net/src/raft_tcp_transport.cpp 의 익명 namespace 로 내렸다 (외부 API 아님). */

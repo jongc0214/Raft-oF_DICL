@@ -14,13 +14,13 @@ namespace nvmeof_raft {
 
 /* AeNetSplit: AENet(= AE_RT - R2)을 구간별로 나눈 값. 모두 ns, 각자 자기 호스트 시계로 잰
  * 구간 길이다. 리더 쪽 시각 A~F, 팔로워 쪽 a~d 는 아래 ApplyTimings 의 ae_* 주석 참고.
- *   l_ser   A -> B  리더 proto 변환(명령 바이트 복사 포함) + ByteSizeLong
+ *   l_ser   A -> B  리더 메타 proto 변환 + ByteSizeLong (명령 바이트는 안 건드린다)
  *   l_lock  B -> C  call_peer 진입 -> call_mu 획득 (같은 피어로 가는 다른 RPC 대기)
- *   l_enc   C -> D  send_buf 에 직접 직렬화 + post_send
- *                   (2026-11-24 L1 이후. 그 전에는 직렬화가 l_ser, memcpy 가 여기였다)
+ *   l_enc   C -> D  send_buf 에 메타 직렬화 + 명령 바이트 gather 복사 + post_send
+ *                   (2026-11-24 L1/L2 이후. 그 전에는 직렬화가 l_ser, memcpy 가 여기였다)
  *   wire    (E - D) - f_res  전송 양방향 + 양쪽 CQE 감지 대기
  *   l_rx    E -> F  응답 decode_frame + post_recv + ParseFromArray + from_proto
- *   f_rx    a -> b  팔로워 ParseFromArray(recv_buf 에서 바로) + from_proto (와이어로 온다)
+ *   f_rx    a -> b  팔로워 메타 ParseFromArray + from_proto + 명령 바이트를 엔트리별 버퍼로 복사 (와이어로 온다)
  *   f_res   a -> d  팔로워 체류 (RDMA 응답 헤더로 온다). f_tx = f_res - R2 - f_rx */
 struct AeNetSplit {
     int64_t l_ser_ns = 0;
@@ -30,6 +30,16 @@ struct AeNetSplit {
     int64_t l_rx_ns = 0;
     int64_t f_rx_ns = 0;
     int64_t f_res_ns = 0;
+    /* [DIAG split] 하위 구간 (진단용). l_conv = to_proto, l_copy = call_mu 뒤 프레임 헤더,
+     * l_fill = send_buf 에 메타 직렬화, l_pcopy = payload gather, f_copy = 프레임 해석,
+     * f_des = 메타 ParseFromArray, f_pcopy = payload 를 엔트리별 버퍼로 복사 */
+    int64_t l_conv_ns = 0;
+    int64_t l_copy_ns = 0;
+    int64_t l_fill_ns = 0;
+    int64_t l_pcopy_ns = 0;
+    int64_t f_copy_ns = 0;
+    int64_t f_des_ns = 0;
+    int64_t f_pcopy_ns = 0;
 };
 
 /* ============================================================
@@ -121,7 +131,10 @@ struct ApplyTimings {
     int64_t storage_sync_ns = 0;   /* StorageIO 중 fdatasync. push 된 배치는 팔로워의 장치 flush (= StorageIO) */
 
     /* AENet 분해 (2026-11-24, 진단용 -- 항등식 밖). 7항의 합이 AENet 이다 (clamp 오차 제외).
-     * RDMA 전송에서만 채워지고, TCP 나 폴백 표본이면 전부 0 이다.
+     * RDMA·TCP 둘 다 채워진다 (폴백 표본이면 전부 0).
+     * D/E/a/d 의 전송별 자리: RDMA 는 post_send 반환 / RECV 완료를 꺼냄, TCP 는 writev 직전 /
+     * 요청 body 를 다 읽음 / 응답 헤더를 읽음. 그래서 TCP 의 ae_wire 에는 양쪽 커널 스택(송수신
+     * 복사, 프로토콜 처리)이 들어간다 -- 두 전송의 ae_wire 차이가 곧 전송 고유 비용이다.
      *
      *   리더                                       팔로워
      *   A  t_rep (AE_RT 시작)
@@ -136,13 +149,20 @@ struct ApplyTimings {
      *
      * ae_wire 는 전송 양방향과 양쪽의 CQE 감지 대기(스핀이 늦게 본 시간)를 합친 것이다.
      * 둘을 나누려면 NIC completion 타임스탬프가 필요하다 (2단계). */
-    int64_t ae_l_ser_ns = 0;    /* A->B  리더 proto 변환 */
+    int64_t ae_l_ser_ns = 0;    /* A->B  리더 메타 proto 변환 */
     int64_t ae_l_lock_ns = 0;   /* B->C  call_mu 대기 */
-    int64_t ae_l_enc_ns = 0;    /* C->D  send_buf 에 직렬화 + post_send */
+    int64_t ae_l_enc_ns = 0;    /* C->D  send_buf 에 직렬화 + 명령 gather + post_send */
     int64_t ae_wire_ns = 0;     /* (E-D) - (d-a)  전송 + CQE 감지 */
     int64_t ae_f_rx_ns = 0;     /* a->b  팔로워 수신 측 decode/parse */
     int64_t ae_f_tx_ns = 0;     /* (d-a) - R2 - f_rx  팔로워 송신 측 (unlock, 직렬화, 프레임) */
     int64_t ae_l_rx_ns = 0;     /* E->F  리더 수신 측 decode/parse */
+    int64_t ae_l_conv_ns = 0;   /* [DIAG split] */
+    int64_t ae_l_copy_ns = 0;
+    int64_t ae_l_fill_ns = 0;
+    int64_t ae_l_pcopy_ns = 0;
+    int64_t ae_f_copy_ns = 0;
+    int64_t ae_f_des_ns = 0;
+    int64_t ae_f_pcopy_ns = 0;
 
     /* QuorumWait = replicate - max(AE 송신까지, AE 전 복사/push 대기) - AE_RT, clamp >= 0.
      * 쿼럼 팔로워의 응답을 받은 뒤 Lock C -> matchIndex 갱신 -> commitIndex 전진 (커밋 부기).
@@ -168,7 +188,7 @@ struct ReplSample {
     int64_t storage_write_ns = 0; /* storage_copy_ns 중 pwrite 합 (destination 만) */
     int64_t storage_sync_ns = 0;  /* storage_copy_ns 중 fdatasync */
     int64_t send_ns = 0;          /* 이 AE 의 송신 시각 (AE_RT 시작, steady_clock epoch ns). 0 = 모름 */
-    AeNetSplit ae_split;          /* AENet 분해 (진단용). RDMA 가 아니면 전부 0 */
+    AeNetSplit ae_split;          /* AENet 분해 (진단용). 전송 시각이 없으면 전부 0 */
     bool leader_side = false;
     /* push 모드에서 팔로워가 pull을 건너뛴 배치 (DECISIONS.md D20). 이때
      * write_pba_rt_ns / storage_copy_ns는 push 대기(Lock A 종료 -> 그 팔로워의

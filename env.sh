@@ -172,7 +172,7 @@ ctrl_for_nqn() {
 #   raft_node 는 자기 항목의 device_path 만 쓰므로(apps/raft_node_main.cpp:270)
 #   다른 멤버 항목은 자리만 채우면 되고, 스토리지·클라이언트 호스트에서도 실패하지 않는다.
 build_cluster() {
-    local kind="$1" col id addr dev nqn sh
+    local kind="$1" col id addr dev nqn sh shn ta
     case "$kind" in
         ipoib) col=1; sh="10.0.0.91:5050" ;;
         eth)   col=2; sh="115.145.173.243:5050" ;;
@@ -183,6 +183,12 @@ build_cluster() {
         addr="$(_pool_field "$id" "$col")"  || { echo "node $id: 풀에 없음" >&2; return 1; }
         nqn="$(_pool_field "$id" 3)"
         dev="$(dev_for_nqn "$nqn" 2>/dev/null)" || dev="nqn:${nqn}"
+        # storage_host = 이 볼륨을 내보내는 스토리지 (분산 구성, 2026-12-21): 이 호스트가 붙은 NVMe-oF
+        #   타깃 주소 + blockcopy 포트. 붙지 않은 호스트(스토리지·클라이언트)는 위 기본값.
+        #   raft_node 는 자기 항목의 storage_host 만 쓴다 (apps/raft_node_main.cpp:437).
+        shn="$sh"
+        ta="$(nvme_paths_for_nqn "$nqn" | awk 'NR==1 {sub(/:[^:]*$/, "", $3); print $3}')"
+        [[ -n "$ta" && "$ta" != "?" ]] && shn="${ta}:5050"
         if [[ "$addr" == DOWN* ]]; then
             echo "node $id: 이 전송 모드($kind)의 링크가 비정상(DOWN). tcp(Ethernet)로만 쓸 수 있다 (env.sh POOL)" >&2
             return 1
@@ -191,7 +197,7 @@ build_cluster() {
             echo "node $id: 풀의 TODO 값(addr=$addr nqn=$nqn)을 채우기 전에는 NODES 에 넣을 수 없다 (env.sh POOL)" >&2
             return 1
         fi
-        CLUSTER+="${CLUSTER:+,}${id}@${addr}@${dev}@${sh}"
+        CLUSTER+="${CLUSTER:+,}${id}@${addr}@${dev}@${shn}"
         ADDRS+="${ADDRS:+,}${addr}"
     done
     export CLUSTER ADDRS
@@ -453,14 +459,20 @@ collect_local_logs() {
 }
 
 # build_bc_devices -> BC_DEVICES (NODES 순서, 스토리지 서버의 raft_blockcopy_server -devices 용)
+#   분산 스토리지(2026-12-21, node4/5/6 -> eternity1/2/3): storage_dev(ublk)가 이 호스트에 없는 볼륨은
+#   다른 스토리지의 것이다 -> 이 호스트가 initiator 로 붙인 장치(POOL nqn)를 쓴다.
+#   단일 스토리지(eternitystorage)는 storage_dev 가 모두 있으므로 그대로다.
 build_bc_devices() {
-    local id sdev
+    local id sdev rdev
     BC_DEVICES=""
     for id in $NODES; do
         sdev="$(_pool_field "$id" 4)" || { echo "node $id: 풀에 없음" >&2; return 1; }
         if [[ -z "$sdev" || "$sdev" == TODO* ]]; then
             echo "node $id: storage_dev 가 풀에 없음 (env.sh POOL, ./nvmeof_ctl.sh map 으로 확인)" >&2
             return 1
+        fi
+        if [[ ! -b "$sdev" ]] && rdev="$(dev_for_nqn "$(_pool_field "$id" 3)" 2>/dev/null)"; then
+            sdev="$rdev"
         fi
         BC_DEVICES+="${BC_DEVICES:+,}${sdev}"
     done
