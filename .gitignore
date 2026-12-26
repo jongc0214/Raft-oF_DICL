@@ -41,3 +41,4 @@ csv/
 third_party/lib/
 spdk
 *.pb.*
+.claude
